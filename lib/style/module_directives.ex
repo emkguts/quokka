@@ -458,7 +458,7 @@ defmodule Quokka.Style.ModuleDirectives do
             {ast, acc} = acc.dealiases |> AliasEnv.expand(ast) |> lift_module_attrs(acc)
             %{acc | attr_directive => [ast | acc[attr_directive]]}
           else
-            %{acc | attr_directive => [ast | acc[attr_directive]]}
+            %{acc | attr_directive => [{:after_alias, ast, acc.dealiases} | acc[attr_directive]]}
           end
 
         {:@, _, [{attr, _, _}]} = ast, acc ->
@@ -474,18 +474,25 @@ defmodule Quokka.Style.ModuleDirectives do
               [sort_multi_children(ast)]
             end
 
-          # import and use might get hoisted above aliases, so need to dealias depending on the layout order
-          needs_dealiasing = directive in [:import, :use] and Enum.member?(before, directive)
+          # Directives hoisted above aliases must be expanded unconditionally; directives placed
+          # after aliases are tagged with the alias env at their source position and reconciled
+          # once the final alias env is known (e.g. when a later alias shadows or introduces a name).
+          before_alias? = Enum.member?(before, directive)
 
           ast =
             cond do
-              needs_dealiasing -> AliasEnv.expand(acc.dealiases, ast)
+              directive in [:import, :use, :require] and before_alias? ->
+                AliasEnv.expand(acc.dealiases, ast)
+
               # A later alias can reference an earlier one (`alias Foo.Bar` then `alias Bar.Baz`
               # means `alias Foo.Bar.Baz`). Sorting reorders aliases, which would move the referenced
               # alias after the line that uses it and silently change the meaning of every dependent alias,
               # so we need to resolve each alias to its full path first and let it sort by that. (#179)
-              directive == :alias -> Enum.map(ast, &AliasEnv.dealias_directive(acc.dealiases, &1))
-              true -> ast
+              directive == :alias ->
+                Enum.map(ast, &AliasEnv.dealias_directive(acc.dealiases, &1))
+
+              true ->
+                Enum.map(ast, &{:after_alias, &1, acc.dealiases})
             end
 
           dealiases =
@@ -498,6 +505,8 @@ defmodule Quokka.Style.ModuleDirectives do
           %{acc | nondirectives: [ast | acc.nondirectives]}
       end)
 
+    final_dealiases = acc.dealiases
+
     # Reversing once we're done accumulating since `reduce`ing into list accs means you're reversed!
     acc =
       acc
@@ -506,16 +515,19 @@ defmodule Quokka.Style.ModuleDirectives do
           {:moduledoc, List.wrap(moduledoc)}
 
         {:use, uses} ->
-          {:use, uses |> Enum.reverse() |> Style.reset_newlines()}
+          {:use, uses |> resolve_after_aliases(final_dealiases) |> Enum.reverse() |> Style.reset_newlines()}
 
         {:alias, to_sort} ->
           {:alias, to_sort |> drop_shadowed_aliases() |> disambiguate_aliases() |> Style.reset_newlines()}
 
         {directive, to_sort} when directive in [:behaviour, :import, :require] ->
-          {directive, sort(to_sort, false)}
+          {directive, to_sort |> resolve_after_aliases(final_dealiases) |> sort(false)}
 
         {:dealiases, d} ->
           {:dealiases, d}
+
+        {k, v} when k in [:moduledoc, :shortdoc] ->
+          {k, v |> resolve_after_aliases(final_dealiases) |> Enum.reverse()}
 
         {k, v} ->
           {k, Enum.reverse(v)}
@@ -611,7 +623,8 @@ defmodule Quokka.Style.ModuleDirectives do
         liftable
         |> Enum.map(&AliasEnv.expand(dealiases, {:alias, m, [{:__aliases__, [{:last, m} | m], &1}]}))
         |> Enum.concat(aliases)
-        |> sort(false)
+        |> disambiguate_aliases()
+        |> Style.reset_newlines()
 
       lifted_directives =
         Map.take(acc, after_alias)
@@ -657,6 +670,9 @@ defmodule Quokka.Style.ModuleDirectives do
         {:skip, zipper |> Zipper.down() |> Zipper.rightmost() |> Zipper.down() |> Zipper.down(), lifts}
 
       {{:quote, _, _}, _} = zipper, lifts ->
+        {:skip, zipper, lifts}
+
+      {{:__aliases__, _, [:"Elixir" | _]}, _} = zipper, lifts ->
         {:skip, zipper, lifts}
 
       {{:__aliases__, _, [first, _ | _] = aliases}, _} = zipper, lifts ->
@@ -825,6 +841,13 @@ defmodule Quokka.Style.ModuleDirectives do
   end
 
   defp sort_multi_children(other), do: other
+
+  defp resolve_after_aliases(items, final_dealiases) do
+    Enum.map(items, fn
+      {:after_alias, ast, env_at_use} -> AliasEnv.reconcile_after_aliases(ast, env_at_use, final_dealiases)
+      ast -> ast
+    end)
+  end
 
   # When two aliases bind the same short name (e.g. `alias D.D` followed by `alias A.D`,
   # or `alias A.B` followed by `alias B.B`), Elixir's last-write-wins semantics mean only

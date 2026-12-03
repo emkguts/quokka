@@ -544,9 +544,9 @@ defmodule Quokka.Style.ModuleDirectivesTest do
           alias C.C
           alias D.D
 
-          require A
           require B
           require C
+          require Elixir.A
 
           def c(x), do: y
 
@@ -806,12 +806,10 @@ defmodule Quokka.Style.ModuleDirectivesTest do
     end
 
     test "sorts, dedupes & expands aliases while respecting groups and dependencies" do
-      # `alias A.{B}` aliases `B` to `A.B`, so the later `alias B.B` resolves to `A.B.B` (and shadows `A.B`).
-      # Expanding it keeps the meaning stable regardless of alias ordering (#179).
-      # Having aliased `A.B.B` (binding `B`), `alias B.E` sorted below it would resolve to `A.B.B.E`,
-      # so it gets disambiguated as `Elixir.B.E`.
-      # Shadowed earlier bindings (`D.D` shadowed by `A.D`, `A.A.A` by `A.A`, `A.B` by `A.B.B`) are dropped
-      # so sorting cannot flip which alias wins.
+      # `alias A.{A.A, B, C, D}` binds `A` to `A.A.A`, so the later `alias A.B` resolves to
+      # `A.A.A.B`, `alias B.B` resolves to `A.A.A.B.B`, and `alias A.A` resolves to `A.A.A.A`.
+      # Shadowed earlier bindings (`D.D`, `A.A.A`, `A.B`) are dropped, and aliases whose leading
+      # segment is shadowed by an alias sorted ahead of them get disambiguated with `Elixir.` (#179).
       assert_style(
         """
         alias D.D
@@ -829,10 +827,10 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         alias A.A
         """,
         """
-        alias A.A
-        alias A.B.B
-        alias A.C
-        alias A.D
+        alias A.A.A.A
+        alias Elixir.A.A.A.B.B
+        alias Elixir.A.C
+        alias Elixir.A.D
         alias Elixir.B.E
         """
       )
@@ -1097,6 +1095,118 @@ defmodule Quokka.Style.ModuleDirectivesTest do
       )
     end
 
+    test "reconciles require when a later alias shadows or introduces its leading segment" do
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar
+          require Bar
+          alias Baz.Bar
+        end
+        """,
+        """
+        defmodule M do
+          alias Baz.Bar
+
+          require Foo.Bar
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar
+          require Bar, as: MyBar
+          alias Baz.Bar
+          alias Other.MyBar
+        end
+        """,
+        """
+        defmodule M do
+          alias Baz.Bar
+          alias Other.MyBar
+
+          require Foo.Bar, as: MyBar
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          require Bar
+          alias Foo.Bar
+        end
+        """,
+        """
+        defmodule M do
+          alias Foo.Bar
+
+          require Elixir.Bar
+        end
+        """
+      )
+
+      # Unshadowed require keeps the short alias name
+      assert_style("""
+      defmodule M do
+        alias Foo.Bar
+
+        require Bar
+      end
+      """)
+    end
+
+    test "expands chained self-referential aliases accurately" do
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+          alias Z.B
+        end
+        """,
+        """
+        defmodule M do
+          alias B.B.C
+          alias Z.B
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+          alias A.B
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B
+          alias Elixir.B.B.C
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+        end
+        """,
+        """
+        defmodule M do
+          alias B.B
+          alias Elixir.B.B.C
+        end
+        """
+      )
+    end
+
     test "doesn't add an Elixir. prefix to an alias that sorts ahead of the alias shadowing its first segment" do
       # `alias MyApp.Models.Money` makes `Money` mean `MyApp.Models.Money` — but only for aliases
       # written *after* it. `Money.Currency` sorts ahead of `MyApp.Models.Money`, so its leading
@@ -1173,11 +1283,11 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         """,
         """
         alias A.A
-        alias A.B.B
         alias D.D
+        alias Elixir.A.B.B
 
-        require A.A
-        require A.C
+        require Elixir.A.A
+        require Elixir.A.C
 
         @type foo :: :ok
         """

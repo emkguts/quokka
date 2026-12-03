@@ -120,6 +120,11 @@ defmodule Quokka.AliasEnv do
     {{:., dm, [{:__aliases__, nm, do_expand(env, namespace)}, :{}]}, cm, children}
   end
 
+  # Don't expand options like `as: MyBar` on `require`/`import` directives.
+  defp expand_ast(env, {directive, meta, [target | rest]}) when directive in [:require, :import] do
+    {directive, meta, [expand_ast(env, target) | rest]}
+  end
+
   defp expand_ast(env, {:__aliases__, meta, modules}) do
     {:__aliases__, meta, do_expand(env, modules)}
   end
@@ -169,6 +174,82 @@ defmodule Quokka.AliasEnv do
     end
   end
 
+  @doc """
+  Reconciles alias references in a directive that stays after `:alias` (such as `require`).
+
+  When moving a directive after the final alias block would change what a module path
+  resolves to (because an earlier alias was later shadowed, or a later alias shadows a
+  previously unaliased leading segment), resolves the path against `env_at_use` and
+  prefixes `Elixir.` if needed so it resolves identically under `final_env`.
+  """
+  def reconcile_after_aliases(ast, env_at_use, final_env) when env_at_use == final_env, do: ast
+
+  def reconcile_after_aliases({directive, meta, [target | rest]}, env_at_use, final_env)
+      when directive in [:require, :import] do
+    {directive, meta, [reconcile_ast(target, env_at_use, final_env) | rest]}
+  end
+
+  def reconcile_after_aliases(ast, env_at_use, final_env) do
+    reconcile_ast(ast, env_at_use, final_env)
+  end
+
+  defp reconcile_ast({{:., dm, [{:__aliases__, nm, namespace}, :{}]}, cm, children}, env_at_use, final_env) do
+    {{:., dm, [{:__aliases__, nm, reconcile_path(namespace, env_at_use, final_env)}, :{}]}, cm, children}
+  end
+
+  defp reconcile_ast({:__aliases__, meta, modules}, env_at_use, final_env) do
+    {:__aliases__, meta, reconcile_path(modules, env_at_use, final_env)}
+  end
+
+  defp reconcile_ast({form, meta, args}, env_at_use, final_env) when is_list(args) do
+    {reconcile_ast(form, env_at_use, final_env), meta, Enum.map(args, &reconcile_ast(&1, env_at_use, final_env))}
+  end
+
+  defp reconcile_ast({a, b}, env_at_use, final_env) do
+    {reconcile_ast(a, env_at_use, final_env), reconcile_ast(b, env_at_use, final_env)}
+  end
+
+  defp reconcile_ast(list, env_at_use, final_env) when is_list(list) do
+    Enum.map(list, &reconcile_ast(&1, env_at_use, final_env))
+  end
+
+  defp reconcile_ast(other, _env_at_use, _final_env), do: other
+
+  defp reconcile_path([:"Elixir" | _] = modules, _env_at_use, _final_env), do: modules
+
+  defp reconcile_path(modules, env_at_use, final_env) do
+    orig = do_expand_strict(env_at_use, modules)
+    after_move = do_expand_strict(final_env, modules)
+
+    if orig == after_move do
+      modules
+    else
+      if do_expand_strict(final_env, orig) == orig do
+        orig
+      else
+        [:"Elixir" | orig]
+      end
+    end
+  end
+
+  # Exact Elixir alias resolution (no `^modules` exemption, so e.g. `require A.A`
+  # written before `alias A.A` detects that `A.A` after `alias A.A` resolves to `A.A.A`).
+  defp do_expand_strict(_env, [:"Elixir" | _] = modules), do: modules
+
+  defp do_expand_strict(env, [first | rest] = modules) do
+    case Map.get(env, first) do
+      resolved when is_list(resolved) ->
+        if Enum.all?(modules, &is_atom/1) and Enum.all?(resolved, &is_atom/1) do
+          resolved ++ rest
+        else
+          modules
+        end
+
+      _ ->
+        modules
+    end
+  end
+
   # Single-step O(1) resolution against `env`.
   # Every entry in `env` is already canonical (resolved at the time it was defined), so we never
   # re-expand the resolved target. This matches Elixir's alias semantics, avoids O(N^2) Macro.Env
@@ -181,12 +262,6 @@ defmodule Quokka.AliasEnv do
         modules
 
       ^modules ->
-        modules
-
-      # A self-referential alias (e.g. `alias Foo.Foo`, `alias A.A.A`) resolves its own leading segment
-      # back to a path that still begins with that segment. Appending a remainder would deepen the path
-      # (`Foo.Bar` -> `Foo.Foo.Bar`, then again on later passes). Leave the path alone in that case.
-      [^first | _] when rest != [] ->
         modules
 
       resolved when is_list(resolved) ->
