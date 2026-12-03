@@ -486,6 +486,11 @@ defmodule Quokka.Style.Pipes do
          true
        ), do: {node, ctx}
 
+  # Don't rewrite operator captures inside `then/2` to `Kernel.op` when `Kernel` imports are restricted
+  # (the operator may resolve to a local/custom override rather than `Kernel.op`).
+  defp fix_pipe({:|>, _, [_, {:then, _, [{:&, _, [{fun, _, _}]}]}]} = node, ctx, _statement_line, true)
+       when fun in @special_ops, do: {node, ctx}
+
   defp fix_pipe(node, ctx, _statement_line, kernel_restricted?) do
     {fix_pipe(node, ctx.comments, kernel_restricted?), ctx}
   end

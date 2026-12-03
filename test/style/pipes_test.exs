@@ -2634,6 +2634,29 @@ defmodule Quokka.Style.PipesTest do
       end
       """)
     end
+
+    test "then captures preserve local operators when Kernel imports are restricted" do
+      assert_style(
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: x |> then(&(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """,
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: then(x, &(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """
+      )
+    end
   end
 
   describe "UtcNowTruncate" do
