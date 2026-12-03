@@ -34,6 +34,27 @@ defmodule Quokka.Style.PipesTest do
       )
     end
 
+    test "wraps keyword list values in brackets" do
+      assert_style(
+        """
+        data
+        |> prepare()
+        |> Map.put(:a, 1)
+        |> Map.put(:opts, enabled: true)
+        """,
+        """
+        data
+        |> prepare()
+        |> Map.merge(%{a: 1, opts: [enabled: true]})
+        """
+      )
+
+      assert_style(
+        "data |> Map.put(:opts, enabled: true, limit: 10) |> Map.put(:a, 1)",
+        "Map.merge(data, %{opts: [enabled: true, limit: 10], a: 1})"
+      )
+    end
+
     test "leaves duplicate and dynamic keys alone" do
       assert_style("data |> Map.put(:a, one()) |> Map.put(:a, two())")
       assert_style("data |> Map.put(key, one()) |> Map.put(:a, two())")
