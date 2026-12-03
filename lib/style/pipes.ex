@@ -796,6 +796,13 @@ defmodule Quokka.Style.Pipes do
        )
        when is_atom(key) do
     key_ast = {:__block__, Keyword.put(key_meta, :format, :keyword), [key]}
+
+    # Bracketless keyword arguments need explicit brackets when moved into a map value.
+    value =
+      if is_list(value),
+        do: {:__block__, [line: key_meta[:line], closing: [line: key_meta[:line]]], [value]},
+        else: value
+
     collect_map_puts(lhs, [{key_ast, value} | entries])
   end
 
