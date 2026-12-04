@@ -174,6 +174,16 @@ defmodule Quokka.Style.Pipes do
     end
   end
 
+  # Pipe into case: case foo |> bar() do ... end => foo |> bar() |> case do ... end
+  def run({{:case, case_meta, [{:|>, _, _} = pipe_chain, clauses]}, _} = zipper, ctx) do
+    if Quokka.Config.pipe_into_case?() do
+      new_node = {:|>, [line: case_meta[:line]], [pipe_chain, {:case, case_meta, [clauses]}]}
+      zipper |> Zipper.replace(new_node) |> run(ctx)
+    else
+      {:cont, zipper, ctx}
+    end
+  end
+
   # a(b |> c[, ...args])
   # The first argument to a function-looking node is a pipe.
   # Maybe pipe the whole thing?

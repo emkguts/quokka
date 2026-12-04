@@ -764,6 +764,24 @@ defmodule Quokka.Style.BlocksTest do
       )
     end
 
+    test "transforms case whose subject becomes a pipe after de-nesting" do
+      assert_style(
+        """
+        case f(x |> g()) do
+          _ -> 1
+        end
+        """,
+        """
+        x
+        |> g()
+        |> f()
+        |> case do
+          _ -> 1
+        end
+        """
+      )
+    end
+
     test "does not transform case without pipe subject" do
       assert_style("""
       case foo do
