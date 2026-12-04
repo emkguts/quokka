@@ -41,7 +41,7 @@ defmodule Quokka.Style.Tests do
     case rewrite_assertion(arg) do
       {:refute, new_arg} ->
         new_node = {:refute, meta, [new_arg]}
-        {:cont, Zipper.replace(zipper, new_node), ctx}
+        zipper |> Zipper.replace(new_node) |> run(ctx)
 
       :no_change ->
         {:cont, zipper, ctx}
@@ -52,7 +52,7 @@ defmodule Quokka.Style.Tests do
     case rewrite_refute_assertion(arg) do
       {:assert, new_arg} ->
         new_node = {:assert, meta, [new_arg]}
-        {:cont, Zipper.replace(zipper, new_node), ctx}
+        zipper |> Zipper.replace(new_node) |> run(ctx)
 
       :no_change ->
         {:cont, zipper, ctx}
@@ -62,22 +62,26 @@ defmodule Quokka.Style.Tests do
   def run(zipper, ctx), do: {:cont, zipper, ctx}
 
   # assert not expr -> refute expr
-  defp rewrite_assertion({:not, _meta, [expr]}), do: {:refute, expr}
+  defp rewrite_assertion({:not, _meta, [expr]}), do: {:refute, unwrap_parens(expr)}
 
   # assert !expr -> refute expr
-  defp rewrite_assertion({:!, _meta, [expr]}), do: {:refute, expr}
+  defp rewrite_assertion({:!, _meta, [expr]}), do: {:refute, unwrap_parens(expr)}
 
   # No rewrite needed
   defp rewrite_assertion(_), do: :no_change
 
   # refute not expr -> assert expr
-  defp rewrite_refute_assertion({:not, _meta, [expr]}), do: {:assert, expr}
+  defp rewrite_refute_assertion({:not, _meta, [expr]}), do: {:assert, unwrap_parens(expr)}
 
   # refute !expr -> assert expr
-  defp rewrite_refute_assertion({:!, _meta, [expr]}), do: {:assert, expr}
+  defp rewrite_refute_assertion({:!, _meta, [expr]}), do: {:assert, unwrap_parens(expr)}
 
   # No rewrite needed
   defp rewrite_refute_assertion(_), do: :no_change
+
+  # The inner negations of `not (not x)` are wrapped in a parens block
+  defp unwrap_parens({:__block__, _, [{op, _, [_]} = expr]}) when op in [:not, :!], do: expr
+  defp unwrap_parens(expr), do: expr
 
   # TODO: These transformations are not semantically equivalent and are commented out
   # because assert expr == nil only passes when expr is nil, while refute expr
