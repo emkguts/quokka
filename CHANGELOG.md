@@ -8,6 +8,7 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 ### Breaking Changes
 
 - `exclude: [:inefficient_functions]` now also disables folding `Enum.map/2` or `Stream.map/2` into piped `Map.new`, `Keyword.new`, `MapSet.new`, and `Enum.into` calls, matching the new nested constructor rewrite. These piped rewrites previously ran even with this exclusion.
+- The pipe-into-case rewrite (`case foo |> bar() do` into `foo |> bar() |> case do`) now belongs to the `:pipes` style instead of `:blocks`, so `exclude: [:pipes]` turns it off and `exclude: [:blocks]` no longer does. `exclude: [:pipe_into_case]` is unchanged.
 
 ### Improvements
 
@@ -24,6 +25,7 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 
 ### Fixes
 
+- Reach the final output in one `mix format` run for a `case` whose subject only becomes a pipe after de-nesting (`case f(x |> g()) do` now becomes `x |> g() |> f() |> case do` right away), and for stacked negations in assertions (`assert !!x()` becomes `assert x()`, `assert not (not (not x()))` becomes `refute x()`). Previously these took several runs, so `mix format --check-formatted` could fail right after `mix format`. Part of [#209](https://github.com/emkguts/quokka/issues/209).
 - Keep comments with their statements when `:configs` sorts `config/*.exs` files. Comments no longer land inside another statement's keyword list or get separated from the statement they describe, and standalone comment blocks stay intact, moving with the statement above them. Fixes [#198](https://github.com/emkguts/quokka/issues/198).
 - Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200).
 - Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187).
