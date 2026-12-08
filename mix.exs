@@ -14,7 +14,7 @@ defmodule Quokka.MixProject do
 
   # Don't forget to bump the README when doing non-patch version changes
   @version "2.14.0"
-  @url "https://github.com/smartrent/quokka"
+  @url "https://github.com/emkguts/quokka"
 
   def project() do
     [
