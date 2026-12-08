@@ -5,19 +5,28 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `exclude: [:inefficient_functions]` now also disables folding `Enum.map/2` or `Stream.map/2` into piped `Map.new`, `Keyword.new`, `MapSet.new`, and `Enum.into` calls, matching the new nested constructor rewrite. These piped rewrites previously ran even with this exclusion.
+
 ### Improvements
 
+- Rewrite `Enum.filter/2` piped into `length/1` or `Kernel.length/1` to `Enum.count/2`.
 - Fold a `Kernel` operator that starts a pipe back into an inline expression (e.g. `foo |> Kernel.||(bar) |> Enum.map(...)` becomes `(foo || bar) |> Enum.map(...)`). This applies to all `Kernel` infix/unary operators (`++`, `||`, `<>`, `/`, `-`, etc.), but only when the operator is the very first function in the pipe.
 - Fold a non-piped `Kernel` operator call back into an inline expression (e.g. `Kernel./(total, size)` becomes `total / size`, `Kernel.-(x)` becomes `-x`). This applies to all `Kernel` infix/unary operators, while operators in pipe position are left to the pipe-folding rewrite above.
 - Added rewrite for `Enum.reduce/3` when it can be replaced by a function from `Enum` module or `Map.new`
 - Support disabling Credo check via `:disabled` section of the configuration
 - Rewrite `Enum.map/2` or `Stream.map/2` followed by `Enum.sum/1` or `Enum.product/1` to `Enum.sum_by/2` or `Enum.product_by/2` on Elixir 1.18+; fuse a preceding `Map.values/1` into the aggregate function.
 - Rewrite `~w` sigils to literal lists (e.g. `~w(foo bar)a` becomes `[:foo, :bar]`). Sigils with interpolation or escape sequences are left alone. Disable it with `exclude: [:sigils]`.
+- Rewrite `Enum.zip/2` followed by `Enum.map/2` with a 2-tuple-destructuring mapper to `Enum.zip_with/3` (e.g. `a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)` becomes `Enum.zip_with(a, b, &f/2)`). Disable it with `exclude: [:inefficient_functions]`.
+- Rewrite `Enum.group_by/2` followed by `Map.new/2` that only counts each group (`fn {k, v} -> {k, length(v)} end` or `Enum.count(v)`) to `Enum.frequencies_by/2`, in both pipe and nested-call forms. `Enum.group_by/3` is left alone. Disable it with `exclude: [:inefficient_functions]`.
+- Rewrite `Map.new(Enum.map(enum, mapper))` to `Map.new(enum, mapper)` (also for `Keyword.new`, `MapSet.new` and `Stream.map`), matching the existing rewrite of the piped form.
 
 ### Fixes
 
 - Fix attribute lifting inside `quote` producing code that doesn't compile.
 - Only lift attribute values that mean the same thing outside the module or `quote` (literals, lists, and module names). Other attributes keep the original directive order.
+- Keep comments with their statements when `:configs` sorts `config/*.exs` files. Comments no longer land inside another statement's keyword list or get separated from the statement they describe, and standalone comment blocks stay intact, moving with the statement above them. Fixes [#198](https://github.com/emkguts/quokka/issues/198).
 - Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200).
 - Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187).
 - Fix captures of special forms being rewritten to invalid name + arity captures. (`&<<&1>>` and `&{&1}` were styled as `&<<>>/1` and `&{}/1`, which are both invalid.)

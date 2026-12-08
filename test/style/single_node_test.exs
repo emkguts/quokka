@@ -90,10 +90,23 @@ defmodule Quokka.Style.SingleNodeTest do
       assert_style "Kernel.*(Kernel.-(a, b), c)", "(a - b) * c"
     end
 
-    test "leaves a piped Kernel operator alone (the Pipes style owns those)" do
-      # later in a chain the operand count differs and folding would change semantics
-      assert_style "a |> b() |> Kernel.++(c)"
-      assert_style "a |> b() |> Kernel.-(c)"
+    test "lets the Pipes style own piped Kernel operators" do
+      assert_style "a |> b() |> Kernel.++(c)", "b(a) ++ c"
+      assert_style "a |> b() |> Kernel.-(c)", "b(a) - c"
+
+      # A non-terminal operator in a longer chain is still left alone.
+      assert_style "a |> b() |> Kernel.++(c) |> d()"
+    end
+
+    test "does not fold Kernel operators in modules restricting Kernel imports" do
+      assert_style("""
+      defmodule Vec do
+        import Kernel, except: [+: 2]
+
+        def {a, b} + {c, d}, do: {Kernel.+(a, c), Kernel.+(b, d)}
+        def a + b when is_number(a) and is_number(b), do: Kernel.+(a, b)
+      end
+      """)
     end
   end
 
@@ -785,6 +798,85 @@ defmodule Quokka.Style.SingleNodeTest do
     test "respects credo config LargeNumbers false" do
       stub(Quokka.Config, :large_numbers_gt, fn -> :infinity end)
       assert_style("10000", "10000")
+    end
+  end
+
+  describe "nested Enum.map in $collectable.new" do
+    test "respects inefficient_functions config" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      for enum <- ["Enum", "Stream"] do
+        assert_style("Enum.into(#{enum}.map(items, mapper), %{})")
+
+        for collectable <- ["Map", "Keyword", "MapSet"] do
+          assert_style("#{collectable}.new(#{enum}.map(items, mapper))")
+          assert_style("Enum.into(#{enum}.map(items, mapper), #{collectable}.new())")
+        end
+      end
+    end
+
+    test "folds the mapper into the collectable constructor" do
+      for collectable <- ["Map", "Keyword", "MapSet"], enum <- ["Enum", "Stream"] do
+        assert_style("#{collectable}.new(#{enum}.map(items, mapper))", "#{collectable}.new(items, mapper)")
+      end
+    end
+
+    test "folds Enum.into and its nested mapper in one pass" do
+      for enum <- ["Enum", "Stream"] do
+        assert_style("Enum.into(#{enum}.map(items, mapper), %{})", "Map.new(items, mapper)")
+
+        for collectable <- ["Map", "Keyword", "MapSet"] do
+          assert_style(
+            "Enum.into(#{enum}.map(items, mapper), #{collectable}.new())",
+            "#{collectable}.new(items, mapper)"
+          )
+        end
+      end
+    end
+
+    test "preserves comments before the nested mapper" do
+      for collectable <- ["Map", "Keyword", "MapSet"], enum <- ["Enum", "Stream"] do
+        assert_style(
+          """
+          #{collectable}.new(
+            # index by id
+            #{enum}.map(users, &{&1.id, &1})
+          )
+          """,
+          """
+          #{collectable}.new(
+            # index by id
+            users,
+            &{&1.id, &1}
+          )
+          """
+        )
+      end
+    end
+
+    test "multiline anonymous mapper" do
+      assert_style(
+        """
+        Map.new(
+          Enum.map(owner_emails, fn job ->
+            email = decode_email(job)
+            {List.first(email.to), email}
+          end)
+        )
+        """,
+        """
+        Map.new(owner_emails, fn job ->
+          email = decode_email(job)
+          {List.first(email.to), email}
+        end)
+        """
+      )
+    end
+
+    test "leaves other shapes alone" do
+      assert_style("Map.new(Enum.map(items, mapper), other)")
+      assert_style("Map.new(Enum.filter(items, filterer))")
+      assert_style("Map.new(Foo.map(items, mapper))")
     end
   end
 
@@ -1631,6 +1723,77 @@ defmodule Quokka.Style.SingleNodeTest do
     end
   end
 
+  describe "Map.new(Enum.group_by(...), counter) => Enum.frequencies_by" do
+    setup do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+      :ok
+    end
+
+    test "rewrites nested group_by and Map.new calls" do
+      assert_style(
+        "Map.new(Enum.group_by(seats, & &1.product_id), fn {product_id, seats} -> {product_id, length(seats)} end)",
+        "Enum.frequencies_by(seats, & &1.product_id)"
+      )
+
+      assert_style(
+        "Map.new(Enum.group_by(seats, &key/1), fn {k, v} -> {k, Enum.count(v)} end)",
+        "Enum.frequencies_by(seats, &key/1)"
+      )
+    end
+
+    test "recognizes Kernel.length" do
+      assert_style(
+        "Map.new(Enum.group_by(seats, & &1.product_id), fn {k, v} -> {k, Kernel.length(v)} end)",
+        "Enum.frequencies_by(seats, & &1.product_id)"
+      )
+    end
+
+    test "preserves comments in a multiline mapper" do
+      assert_style(
+        """
+        Map.new(Enum.group_by(seats, & &1.product_id), fn {k, v} ->
+          # note
+          {k, length(v)}
+        end)
+        """,
+        """
+        # note
+        Enum.frequencies_by(seats, & &1.product_id)
+        """
+      )
+    end
+
+    test "moves mapper comments above an assignment" do
+      assert_style(
+        """
+        counts =
+          Map.new(Enum.group_by(seats, & &1.product_id), fn {k, v} ->
+            # note
+            {k, length(v)}
+          end)
+        """,
+        """
+        # note
+        counts =
+          Enum.frequencies_by(seats, & &1.product_id)
+        """
+      )
+    end
+
+    test "leaves collectors that do more than count alone" do
+      assert_style("Map.new(Enum.group_by(seats, & &1.id), fn {k, v} -> {k, length(v) * 2} end)")
+      assert_style("Map.new(Enum.group_by(seats, & &1.id), fn {k, v} -> {k, Enum.count(v, & &1.active)} end)")
+      assert_style("Map.new(Enum.group_by(seats, & &1.id), fn {k, v} -> {to_string(k), length(v)} end)")
+      assert_style("Map.new(Enum.group_by(seats, & &1.id, & &1.name), fn {k, v} -> {k, length(v)} end)")
+    end
+
+    test "respects the inefficient_functions exclusion" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      assert_style("Map.new(Enum.group_by(seats, & &1.id), fn {k, v} -> {k, length(v)} end)")
+    end
+  end
+
   describe "Enum.sum/product(Enum.map/Stream.map) => Enum.sum_by/product_by" do
     setup do
       stub(Quokka.Config, :elixir_version, fn -> "1.18.0" end)
@@ -1891,6 +2054,11 @@ defmodule Quokka.Style.SingleNodeTest do
       assert_style("Enum.reduce(items, {[], []}, fn item, {a, b} -> {[item | a], b} end)")
     end
 
+    test "reducer where item pattern also binds the accumulator variable" do
+      stub(Quokka.Config, :elixir_version, fn -> "1.18.0" end)
+      assert_style("Enum.reduce([{1, 9}], 0, fn {x, acc}, acc -> x * x + acc end)")
+    end
+
     test "respects inefficient_functions config" do
       stub(Quokka.Config, :elixir_version, fn -> "1.18.0" end)
       stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
@@ -1956,8 +2124,9 @@ defmodule Quokka.Style.SingleNodeTest do
 
       a_through_d =
         combiners
-        |> Enum.zip(["a", "b", ["c"], "d"])
-        |> Enum.map(fn {combiner, arg} -> ~s'String.starts_with?(foo, #{inspect(arg)}) #{combiner} ' end)
+        |> Enum.zip_with(["a", "b", ["c"], "d"], fn combiner, arg ->
+          ~s'String.starts_with?(foo, #{inspect(arg)}) #{combiner} '
+        end)
 
       assert_style(
         ~s'#{a_through_d} String.starts_with?(foo, "e") ',
@@ -1992,6 +2161,49 @@ defmodule Quokka.Style.SingleNodeTest do
       assert_style(
         ~s|String.starts_with?(foo, "a") or flag or String.starts_with?(foo, "b") or String.starts_with?(foo, "c")|,
         ~s|String.starts_with?(foo, "a") or flag or String.starts_with?(foo, ["b", "c"])|
+      )
+    end
+
+    test "preserves || vs or operators between non-merged operands" do
+      assert_style(
+        ~s|opts[:force] \|\| String.ends_with?(path, ".ex") or String.ends_with?(path, ".exs")|,
+        ~s|opts[:force] \|\| String.ends_with?(path, [".ex", ".exs"])|
+      )
+
+      assert_style(
+        ~s|flag or String.starts_with?(s, "a") \|\| String.starts_with?(s, "b")|,
+        ~s|flag or String.starts_with?(s, ["a", "b"])|
+      )
+
+      # Elixir 1.19+ adds clarifying parens around mixed `||`/`or` on the left; match the host formatter.
+      expected_or =
+        ~s|(x \|\| y) or String.starts_with?(s, ["a", "b"])|
+        |> Code.format_string!()
+        |> IO.iodata_to_binary()
+
+      assert_style(
+        ~s|(x \|\| y) or String.starts_with?(s, "a") or String.starts_with?(s, "b")|,
+        expected_or
+      )
+
+      expected_bar =
+        ~s|(a or b) \|\| String.starts_with?(s, ["a", "b"])|
+        |> Code.format_string!()
+        |> IO.iodata_to_binary()
+
+      assert_style(
+        ~s|(a or b) \|\| String.starts_with?(s, "a") \|\| String.starts_with?(s, "b")|,
+        expected_bar
+      )
+
+      assert_style(
+        ~s|x \|\| (String.ends_with?(s, "a") or String.starts_with?(s, "b") or String.starts_with?(s, "c"))|,
+        ~s|x \|\| (String.ends_with?(s, "a") or String.starts_with?(s, ["b", "c"]))|
+      )
+
+      assert_style(
+        ~s|String.starts_with?(s, "a") \|\| (String.starts_with?(s, "b") or String.starts_with?(s, "c"))|,
+        ~s|String.starts_with?(s, ["a", "b", "c"])|
       )
     end
 

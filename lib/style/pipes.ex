@@ -31,13 +31,16 @@ defmodule Quokka.Style.Pipes do
   alias Quokka.Style
   alias Quokka.Zipper
 
+  require Quokka.Style
+
   @collectable [:Map, :Keyword, :MapSet]
   @enum [:Enum, :Stream]
+  @uncapturable Enum.uniq(Keyword.keys(Kernel.SpecialForms.__info__(:macros)) ++ Keyword.keys(Kernel.__info__(:macros)))
 
   # most of these values were lifted directly from credo's pipe_chain_start.ex
   @literal [:__block__, :__aliases__, :unquote]
   @value_constructors [:%, :%{}, :.., :..//, :<<>>, :@, :{}, :^, :&, :fn, :from]
-  @kernel_ops [
+  @kernel_infix_ops [
     :++,
     :--,
     :&&,
@@ -57,19 +60,28 @@ defmodule Quokka.Style.Pipes do
     :!=,
     :!==,
     :===,
-    :<>,
-    :!,
-    :not
+    :<>
   ]
+  @kernel_unary_ops [:-, :+, :!, :not]
+  @kernel_ops @kernel_infix_ops ++ [:!, :not]
   @special_ops [:|||, :&&&, :<<<, :>>>, :<<~, :~>>, :<~, :~>, :<~>]
   @special_ops @literal ++ @value_constructors ++ @kernel_ops ++ @special_ops
 
   def run({{:|>, _, _}, _} = zipper, ctx) do
     case fix_pipe_start(zipper) do
       {{:|>, _, _}, _} = zipper ->
-        case Zipper.traverse(zipper, fn {node, meta} ->
-               {node |> fix_pipe() |> maybe_break_one_pipe_per_line(), meta}
-             end) do
+        statement_line = Style.statement_line(zipper)
+        kernel_restricted? = Style.kernel_import_restricted?(zipper)
+
+        {zipper, ctx} =
+          Zipper.traverse(zipper, ctx, fn {node, meta}, ctx ->
+            {node, ctx} = fix_pipe(node, ctx, statement_line, kernel_restricted?)
+            {{maybe_break_one_pipe_per_line(node), meta}, ctx}
+          end)
+
+        zipper = if kernel_restricted?, do: zipper, else: maybe_fold_leading_kernel_ops(zipper, ctx.comments)
+
+        case maybe_fold_two_step_infix(zipper, kernel_restricted?, ctx.comments) do
           {{:|>, _, [{:|>, _, _}, _]}, _} = chain_zipper ->
             {:cont, find_pipe_start(chain_zipper), ctx}
 
@@ -79,13 +91,7 @@ defmodule Quokka.Style.Pipes do
 
           # unpipe a single pipe zipper
           {{:|>, _, [{lhs_fun, _, _} = lhs, {fun, _, _} = rhs]}, _} = single_pipe_zipper ->
-            exclusions = Quokka.Config.piped_function_exclusions()
-
-            if Quokka.Config.single_pipe_flag?() and
-                 lhs_fun not in exclusions and
-                 alias_function_usage_to_existing_atom(lhs_fun) not in exclusions and
-                 fun not in exclusions and
-                 alias_function_usage_to_existing_atom(fun) not in exclusions do
+            if single_pipe_rewritable?(lhs_fun, fun) do
               {fun, rhs_meta, args} = rhs
               {_, lhs_meta, _} = lhs
               lhs_line = lhs_meta[:line]
@@ -255,6 +261,109 @@ defmodule Quokka.Style.Pipes do
 
   defp alias_function_usage_to_existing_atom(_), do: nil
 
+  defp maybe_fold_leading_kernel_ops({node, _} = zipper, comments) do
+    case fold_leading_kernel_ops(node, comments) do
+      ^node -> zipper
+      folded -> Zipper.replace(zipper, folded)
+    end
+  end
+
+  defp fold_leading_kernel_ops({:|>, pm, [lhs, {{:., _, [{_, _, [:Kernel]}, op]}, _, args} = rhs]} = pipe, comments)
+       when op in @kernel_ops do
+    case fold_leading_kernel_ops(lhs, comments) do
+      {:|>, _, _} -> pipe
+      folded_lhs -> fold_kernel_op({:|>, pm, [folded_lhs, rhs]}, folded_lhs, op, args, comments)
+    end
+  end
+
+  defp fold_leading_kernel_ops(node, _comments), do: node
+
+  # binary op: `lhs |> Kernel.op(rhs)` => `lhs op rhs`
+  # Skip folding when `lhs` contains comments: wrapping a multiline commented expression in
+  # parenthesized `(lhs op rhs) |> ...` causes Elixir's formatter to eject the comment on re-format.
+  defp fold_kernel_op(pipe, {_, lhs_meta, _} = lhs, op, [rhs], comments) when op in @kernel_infix_ops do
+    if has_comments_in_range?(comments, lhs_meta[:line], Style.max_line(lhs)) do
+      pipe
+    else
+      maybe_set_line({op, [line: lhs_meta[:line]], [lhs, rhs]}, lhs_meta[:line], comments)
+    end
+  end
+
+  # unary op: `lhs |> Kernel.op()` => `op lhs` (e.g. `a |> Kernel.-()` => `-a`)
+  defp fold_kernel_op(pipe, {_, lhs_meta, _} = lhs, op, [], comments) when op in @kernel_unary_ops do
+    if has_comments_in_range?(comments, lhs_meta[:line], Style.max_line(lhs)) do
+      pipe
+    else
+      maybe_set_line({op, [line: lhs_meta[:line]], [lhs]}, lhs_meta[:line], comments)
+    end
+  end
+
+  defp fold_kernel_op(pipe, _lhs, _op, _args, _comments), do: pipe
+
+  defp maybe_fold_two_step_infix(
+         {{:|>, _,
+           [
+             {:|>, _, [{lhs_fun, lhs_meta, _} = lhs, {fun, fun_meta, args}]},
+             {{:., _, [{_, _, [:Kernel]}, op]}, _, [rhs]}
+           ]}, _} = zipper,
+         false,
+         comments
+       )
+       when op in @kernel_infix_ops and lhs_fun != :|> do
+    if terminal_pipe_chain?(zipper) and piped_functions_rewritable?(lhs_fun, fun) do
+      line = lhs_meta[:line]
+      fun_line = fun_meta[:line]
+
+      lhs_for_call =
+        if is_integer(fun_line) and line == Style.max_line(lhs),
+          do: Style.set_line(lhs, fun_line),
+          else: lhs
+
+      function_call = {fun, fun_meta, [lhs_for_call | args || []]}
+      Zipper.replace(zipper, maybe_set_line({op, [line: line], [function_call, rhs]}, line, comments))
+    else
+      zipper
+    end
+  end
+
+  defp maybe_fold_two_step_infix(zipper, _kernel_restricted?, _comments), do: zipper
+
+  # Only flatten line metadata when the folded expression contains no internal comments;
+  # otherwise `Style.set_line` collapses multiline bodies and ejects their comments.
+  defp maybe_set_line(node, line, comments) do
+    if has_comments_in_range?(comments, line, Style.max_line(node)) do
+      node
+    else
+      Style.set_line(node, line)
+    end
+  end
+
+  defp has_comments_in_range?(comments, first_line, last_line) when is_integer(first_line) and is_integer(last_line) do
+    Enum.any?(comments, &(&1.line >= first_line and &1.line <= last_line))
+  end
+
+  defp has_comments_in_range?(_comments, _first_line, _last_line), do: false
+
+  defp terminal_pipe_chain?({pipe, _} = zipper) do
+    case Zipper.up(zipper) do
+      {{:|>, _, [^pipe, _]}, _} -> false
+      _ -> true
+    end
+  end
+
+  defp single_pipe_rewritable?(lhs_fun, fun) do
+    Quokka.Config.single_pipe_flag?() and piped_functions_rewritable?(lhs_fun, fun)
+  end
+
+  defp piped_functions_rewritable?(lhs_fun, fun) do
+    exclusions = Quokka.Config.piped_function_exclusions()
+
+    lhs_fun not in exclusions and
+      alias_function_usage_to_existing_atom(lhs_fun) not in exclusions and
+      fun not in exclusions and
+      alias_function_usage_to_existing_atom(fun) not in exclusions
+  end
+
   defp fix_pipe_start({pipe, zmeta} = zipper) do
     {{:|>, pipe_meta, [lhs, rhs]}, _} = start_zipper = find_pipe_start({pipe, nil})
 
@@ -342,8 +451,64 @@ defmodule Quokka.Style.Pipes do
     quote do: {:|>, _, [{:|>, unquote(pm), [unquote(a), unquote(b)]}, unquote(c)]}
   end
 
+  # `lhs |> Enum.group_by(key_fun) |> Map.new(fn {k, v} -> {k, length(v)} end)` => `lhs |> Enum.frequencies_by(key_fun)`
+  defp fix_pipe(
+         pipe_chain(
+           pm,
+           lhs,
+           {{:., dm, [{_, _, [:Enum]} = enum, :group_by]}, gm, [key_fun]},
+           {{:., _, [{_, _, [:Map]}, :new]}, _, [mapper]}
+         ) = node,
+         ctx,
+         statement_line,
+         _kernel_restricted?
+       ) do
+    if Quokka.Config.inefficient_function_rewrites?() and Style.group_counting_mapper?(mapper) do
+      comments = Style.move_comments_before(ctx.comments, mapper, statement_line)
+      {{:|>, pm, [lhs, {{:., dm, [enum, :frequencies_by]}, gm, [key_fun]}]}, %{ctx | comments: comments}}
+    else
+      {node, ctx}
+    end
+  end
+
+  # Don't rewrite bare `length/1` when `Kernel` imports are restricted (could be a local `length/1`)
+  defp fix_pipe(
+         pipe_chain(pm, lhs, {{:., _, [{_, _, [:Enum]}, :filter]}, _, [_]} = filter, {:length, lm, nil}),
+         ctx,
+         _statement_line,
+         true
+       ), do: {{:|>, pm, [{:|>, pm, [lhs, filter]}, {:length, lm, []}]}, ctx}
+
+  defp fix_pipe(
+         pipe_chain(_pm, _lhs, {{:., _, [{_, _, [:Enum]}, :filter]}, _, [_]}, {:length, _, []}) = node,
+         ctx,
+         _statement_line,
+         true
+       ), do: {node, ctx}
+
+  # Don't rewrite operator captures inside `then/2` to `Kernel.op` when `Kernel` imports are restricted
+  # (the operator may resolve to a local/custom override rather than `Kernel.op`).
+  defp fix_pipe({:|>, _, [_, {:then, _, [{:&, _, [{fun, _, _}]}]}]} = node, ctx, _statement_line, true)
+       when fun in @special_ops, do: {node, ctx}
+
+  defp fix_pipe(node, ctx, _statement_line, kernel_restricted?) do
+    {fix_pipe(node, ctx.comments, kernel_restricted?), ctx}
+  end
+
+  defp fix_pipe(node, comments, kernel_restricted?) do
+    case fix_pipe(node) do
+      {:|>, _pm, [_lhs, {{:., _, [{_, _, [:Kernel]}, op]}, _, _args}]} = pipe
+      when op in @kernel_ops and not kernel_restricted? ->
+        fold_leading_kernel_ops(pipe, comments)
+
+      rewritten ->
+        rewritten
+    end
+  end
+
   # a |> fun => a |> fun()
-  defp fix_pipe({:|>, m, [lhs, {fun, m2, nil}]}), do: {:|>, m, [lhs, {fun, m2, []}]}
+  # recurses so that other rewrites see the parenthesized call in a single pass
+  defp fix_pipe({:|>, m, [lhs, {fun, m2, nil}]}), do: fix_pipe({:|>, m, [lhs, {fun, m2, []}]})
 
   # a |> then(&fun(&1, d)) |> c => a |> fun(d) |> c()
   defp fix_pipe({:|>, m, [lhs, {:then, _, [{:&, _, [{fun, m2, [{:&, _, _} | args]}]}]}]} = pipe) do
@@ -433,7 +598,14 @@ defmodule Quokka.Style.Pipes do
     {:|>, pm, [lhs, {reverse, [line: meta[:line]], [enum]}]}
   end
 
-  # `lhs |> Enum.filter(filterer) |> Enum.count()` => `lhs |> Enum.count(count)`
+  # `lhs |> Enum.filter(filterer) |> length()` => `lhs |> Enum.count(filterer)`
+  # `lhs |> Enum.filter(filterer) |> Kernel.length()` => `lhs |> Enum.count(filterer)`
+  defp fix_pipe(pipe_chain(pm, lhs, {{:., dm, [{_, _, [:Enum]} = enum, :filter]}, meta, [filterer]}, {length, _, []}))
+       when Style.is_length(length) do
+    {:|>, pm, [lhs, {{:., dm, [enum, :count]}, [line: meta[:line]], [filterer]}]}
+  end
+
+  # `lhs |> Enum.filter(filterer) |> Enum.count()` => `lhs |> Enum.count(filterer)`
   defp fix_pipe(
          pipe_chain(
            pm,
@@ -491,6 +663,26 @@ defmodule Quokka.Style.Pipes do
     {:|>, pm, [lhs, rhs]}
   end
 
+  # `lhs |> Enum.zip(other) |> Enum.map(fn {a, b} -> f(a, b) end)` => `lhs |> Enum.zip_with(other, &f/2)`
+  # `lhs |> Enum.zip(other) |> Enum.map(fn {a, b} -> body end)` => `lhs |> Enum.zip_with(other, fn a, b -> body end)`
+  defp fix_pipe(
+         pipe_chain(
+           pm,
+           lhs,
+           {{:., _, [{_, _, [:Enum]}, :zip]}, _, [other]},
+           {{:., dm, [{_, _, [:Enum]} = enum, :map]}, mm, [{:fn, fn_meta, arrows}]}
+         ) = node
+       ) do
+    with true <- Quokka.Config.inefficient_function_rewrites?(),
+         {:ok, arrows} <- untuple_zip_arrows(arrows) do
+      zipper_fun = zip_with_capture(arrows, fn_meta) || {:fn, fn_meta, arrows}
+      other = Style.set_line(other, dm[:line])
+      {:|>, pm, [lhs, {{:., dm, [enum, :zip_with]}, mm, [other, zipper_fun]}]}
+    else
+      _ -> node
+    end
+  end
+
   # `map |> Map.values() |> Enum.sum_by(mapper)`
   #   => `map |> Enum.sum_by(fn {_, value} -> mapper.(value) end)`
   # The same applies to Enum.product_by/2.
@@ -541,7 +733,7 @@ defmodule Quokka.Style.Pipes do
              lhs,
              {{:., dm, [{_, _, [unquote(m)]}, :delete]}, meta, [key1]},
              {{:., _, [{_, _, [unquote(m)]}, :delete]}, _, [key2]}
-           )
+           ) = node
          ) do
       if Quokka.Config.inefficient_function_rewrites?() do
         keys = {:__block__, meta, [[key1, key2]]}
@@ -549,7 +741,7 @@ defmodule Quokka.Style.Pipes do
         # recurse to handle the case of Map/Keyword.delete followed by Map/Keyword.drop
         fix_pipe({:|>, pm, [lhs, drop_call]})
       else
-        {:|>, pm, [lhs, {{:., dm, [{:__aliases__, dm, [unquote(m)]}, :delete]}, meta, [key1]}]}
+        node
       end
     end
 
@@ -560,7 +752,7 @@ defmodule Quokka.Style.Pipes do
              lhs,
              {{:., dm, [{_, _, [unquote(m)]}, :delete]}, meta, [key1]},
              {{:., _, [{_, _, [unquote(m)]}, :drop]}, _, [{:__block__, _, [existing_keys]}]}
-           )
+           ) = node
          ) do
       if Quokka.Config.inefficient_function_rewrites?() do
         keys = {:__block__, meta, [[key1 | existing_keys]]}
@@ -568,7 +760,7 @@ defmodule Quokka.Style.Pipes do
         # recursively continue simplifying Map/Keyword.delete or Map/Keyword.drop chains
         fix_pipe({:|>, pm, [lhs, drop_call]})
       else
-        {:|>, pm, [lhs, {{:., dm, [{:__aliases__, dm, [unquote(m)]}, :delete]}, meta, [key1]}]}
+        node
       end
     end
 
@@ -579,7 +771,7 @@ defmodule Quokka.Style.Pipes do
              lhs,
              {{:., dm, [{_, _, [unquote(m)]}, :drop]}, meta, [{:__block__, _, [existing_keys]}]},
              {{:., _, [{_, _, [unquote(m)]}, :delete]}, _, [key3]}
-           )
+           ) = node
          ) do
       if Quokka.Config.inefficient_function_rewrites?() do
         keys = {:__block__, meta, [existing_keys ++ [key3]]}
@@ -587,8 +779,7 @@ defmodule Quokka.Style.Pipes do
         # recursively continue simplifying Map/Keyword.delete or Map/Keyword.drop chains
         fix_pipe({:|>, pm, [lhs, drop_call]})
       else
-        {:|>, pm,
-         [lhs, {{:., dm, [{:__aliases__, dm, [unquote(m)]}, :drop]}, meta, [{:__block__, meta, [existing_keys]}]}]}
+        node
       end
     end
 
@@ -599,7 +790,7 @@ defmodule Quokka.Style.Pipes do
              lhs,
              {{:., dm, [{_, _, [unquote(m)]}, :drop]}, meta, [{:__block__, _, [existing_keys1]}]},
              {{:., _, [{_, _, [unquote(m)]}, :drop]}, _, [{:__block__, _, [existing_keys2]}]}
-           )
+           ) = node
          ) do
       if Quokka.Config.inefficient_function_rewrites?() do
         keys = {:__block__, meta, [existing_keys1 ++ existing_keys2]}
@@ -607,8 +798,7 @@ defmodule Quokka.Style.Pipes do
         # recursively continue simplifying Map/Keyword.delete or Map/Keyword.drop chains
         fix_pipe({:|>, pm, [lhs, drop_call]})
       else
-        {:|>, pm,
-         [lhs, {{:., dm, [{:__aliases__, dm, [unquote(m)]}, :drop]}, meta, [{:__block__, meta, [existing_keys1]}]}]}
+        node
       end
     end
   end
@@ -622,23 +812,27 @@ defmodule Quokka.Style.Pipes do
            lhs,
            {{:., dm, [{_, _, [mod]}, :map]}, em, [mapper]},
            {{:., _, [{_, _, [:Enum]}, :into]} = into, _, [collectable]}
-         )
+         ) = node
        )
        when mod in @enum do
-    rhs =
-      case collectable do
-        {{:., _, [{_, _, [mod]}, :new]}, _, []} when mod in @collectable ->
-          {{:., dm, [{:__aliases__, dm, [mod]}, :new]}, em, [mapper]}
+    if Quokka.Config.inefficient_function_rewrites?() do
+      rhs =
+        case collectable do
+          {{:., _, [{_, _, [mod]}, :new]}, _, []} when mod in @collectable ->
+            {{:., dm, [{:__aliases__, dm, [mod]}, :new]}, em, [mapper]}
 
-        {:%{}, _, []} ->
-          {{:., dm, [{:__aliases__, dm, [:Map]}, :new]}, em, [mapper]}
+          {:%{}, _, []} ->
+            {{:., dm, [{:__aliases__, dm, [:Map]}, :new]}, em, [mapper]}
 
-        _ ->
-          {into, m, [collectable]} = Style.set_line({into, em, [collectable]}, dm[:line])
-          {into, m, [collectable, mapper]}
-      end
+          _ ->
+            {into, m, [collectable]} = Style.set_line({into, em, [collectable]}, dm[:line])
+            {into, m, [collectable, mapper]}
+        end
 
-    {:|>, pm, [lhs, rhs]}
+      {:|>, pm, [lhs, rhs]}
+    else
+      node
+    end
   end
 
   # `lhs |> Enum.map(mapper) |> Map.new()` => `lhs |> Map.new(mapper)`
@@ -648,10 +842,12 @@ defmodule Quokka.Style.Pipes do
            lhs,
            {{:., _, [{_, _, [enum]}, :map]}, em, [mapper]},
            {{:., _, [{_, _, [mod]}, :new]} = new, _, []}
-         )
+         ) = node
        )
        when mod in @collectable and enum in @enum do
-    {:|>, pm, [lhs, {Style.set_line(new, em[:line]), em, [mapper]}]}
+    if Quokka.Config.inefficient_function_rewrites?(),
+      do: {:|>, pm, [lhs, {Style.set_line(new, em[:line]), em, [mapper]}]},
+      else: node
   end
 
   # When a `Kernel` operator is the first function in a pipe, fold it back into an inline
@@ -666,21 +862,71 @@ defmodule Quokka.Style.Pipes do
   #     (foo || bar)
   #     |> Enum.map(...)
   #
-  # We only fold when the left-hand side isn't itself a pipe (the operator really is the
-  # very first step). Folding a later step (`a |> b() |> Kernel.++(c)`) would change semantics,
-  # since operators like `++` bind tighter than `|>`, so those are left as-is.
-  defp fix_pipe({:|>, _pm, [{:|>, _, _}, {{:., _, [{_, _, [:Kernel]}, op]}, _, _}]} = pipe) when op in @kernel_ops,
-    do: pipe
+  defp fix_pipe({:|>, meta, [_, {{:., dot_meta, [{:__aliases__, _, [:Map]} = mod, :put]}, call_meta, [_, _]}]} = node) do
+    {base, entries} = collect_map_puts(node, [])
 
-  # binary op: `lhs |> Kernel.op(rhs)` => `lhs op rhs`
-  defp fix_pipe({:|>, _pm, [{_, lhs_meta, _} = lhs, {{:., _, [{_, _, [:Kernel]}, op]}, _, [rhs]}]})
-       when op in @kernel_ops, do: Style.set_line({op, [line: lhs_meta[:line]], [lhs, rhs]}, lhs_meta[:line])
-
-  # unary op: `lhs |> Kernel.op()` => `op lhs` (e.g. `a |> Kernel.-()` => `-a`)
-  defp fix_pipe({:|>, _pm, [{_, lhs_meta, _} = lhs, {{:., _, [{_, _, [:Kernel]}, op]}, _, []}]}) when op in @kernel_ops,
-    do: Style.set_line({op, [line: lhs_meta[:line]], [lhs]}, lhs_meta[:line])
+    if Quokka.Config.inefficient_function_rewrites?() and length(entries) >= 2 and
+         Enum.uniq_by(entries, fn {{:__block__, _, [key]}, _} -> key end) == entries do
+      map = {:%{}, [line: meta[:line]], entries}
+      {:|>, meta, [base, {{:., dot_meta, [mod, :merge]}, call_meta, [map]}]}
+    else
+      node
+    end
+  end
 
   defp fix_pipe(node), do: node
+
+  defp collect_map_puts(
+         {:|>, _, [lhs, {{:., _, [{:__aliases__, _, [:Map]}, :put]}, _, [{:__block__, key_meta, [key]}, value]}]},
+         entries
+       )
+       when is_atom(key) do
+    key_ast = {:__block__, Keyword.put(key_meta, :format, :keyword), [key]}
+
+    # Bracketless keyword arguments need explicit brackets when moved into a map value.
+    value =
+      if is_list(value),
+        do: {:__block__, [line: key_meta[:line], closing: [line: key_meta[:line]]], [value]},
+        else: value
+
+    collect_map_puts(lhs, [{key_ast, value} | entries])
+  end
+
+  defp collect_map_puts(node, entries), do: {node, entries}
+
+  defp untuple_zip_arrows(arrows) do
+    arrows = Enum.map(arrows, &untuple_zip_arrow/1)
+    if :error in arrows, do: :error, else: {:ok, arrows}
+  end
+
+  defp untuple_zip_arrow({:->, am, [[{:when, wm, [{:__block__, _, [{a, b}]} | guards]}], body]}),
+    do: {:->, am, [[{:when, wm, [a, b | guards]}], body]}
+
+  defp untuple_zip_arrow({:->, am, [[{:__block__, _, [{a, b}]}], body]}), do: {:->, am, [[a, b], body]}
+  defp untuple_zip_arrow(_arrow), do: :error
+
+  defp zip_with_capture([{:->, _, [[{a, _, ac}, {b, _, bc}], {fun, fun_meta, [{a, _, ac2}, {b, _, bc2}]}]}], fn_meta)
+       when a != b and is_atom(a) and is_atom(b) and is_atom(ac) and is_atom(bc) and is_atom(ac2) and is_atom(bc2) do
+    capture_target =
+      case fun do
+        name when is_atom(name) ->
+          if name not in @uncapturable and not Macro.operator?(name, 2), do: {name, fun_meta, nil}
+
+        {:., dot_meta, [{:__aliases__, _, _} = module, name]} when is_atom(name) ->
+          {{:., dot_meta, [module, name]}, [no_parens: true] ++ Keyword.take(fun_meta, [:line]), []}
+
+        _ ->
+          nil
+      end
+
+    if capture_target do
+      line_meta = Keyword.take(fn_meta, [:line])
+      arity = {:__block__, Keyword.put(line_meta, :token, "2"), [2]}
+      {:&, line_meta, [{:/, line_meta, [capture_target, arity]}]}
+    end
+  end
+
+  defp zip_with_capture(_arrows, _fn_meta), do: nil
 
   defp safely_closable_mapper?({name, _, context}) when is_atom(name) and (is_atom(context) or is_nil(context)),
     do: true

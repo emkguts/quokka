@@ -139,7 +139,7 @@ if foo |> MyModule.transform() |> Enum.count(enum) > 0, do: "not empty"
 `String.starts_with?/2`, `String.ends_with?/2`, and `String.contains?/2` all accept a list of
 patterns as their second argument, returning `true` if any of them match. When multiple checks
 against the *same* subject are combined with `or`/`||`, Quokka collapses them into a single call with a
-list. When the input string is large, this is a significant performance improvement for `String.contains/2`
+list. When the input string is large, this is a significant performance improvement for `String.contains?/2`
 because internally, it will use `:binary.match/2` to only scan the input string once. In the other cases,
 it's more or less a wash—just a nice readability improvement.
 
@@ -188,6 +188,22 @@ Note that all of the examples below also apply to pipes (`enum |> Enum.into(...)
 | `Enum.into(enum, %{}, fn x -> {x, x} end)` | `Map.new(enum, fn x -> {x, x} end)` |
 | `Enum.into(enum, [])`                      | `Enum.to_list(enum)`                |
 | `Enum.into(enum, [], mapper)`              | `Enum.map(enum, mapper)`            |
+
+### `X.new(Enum.map(enum, mapper))` -> `X.new(enum, mapper)`
+
+`Map.new/2`, `Keyword.new/2` and `MapSet.new/2` take a mapper, so there's no need to build an intermediate list with `Enum.map/2` (or `Stream.map/2`) first. The piped form (`enum |> Enum.map(mapper) |> Map.new()`) is covered in [Pipe Chains](pipes.md#piped-function-optimizations).
+
+| Before                                     | After                         |
+| ------------------------------------------ | ----------------------------- |
+| `Map.new(Enum.map(enum, mapper))`          | `Map.new(enum, mapper)`       |
+| `Keyword.new(Enum.map(enum, mapper))`      | `Keyword.new(enum, mapper)`   |
+| `MapSet.new(Stream.map(enum, mapper))`     | `MapSet.new(enum, mapper)`    |
+| `Enum.into(Enum.map(enum, mapper), %{})`   | `Map.new(enum, mapper)`       |
+| `Enum.into(Stream.map(enum, mapper), MapSet.new())` | `MapSet.new(enum, mapper)` |
+
+The `Enum.into/2` forms are fully rewritten in one formatting pass.
+
+Both the nested and piped forms respect `exclude: [:inefficient_functions]`.
 
 ### Map/Keyword.merge w/ single key literal -> X.put
 
@@ -281,6 +297,31 @@ Enum.product(Enum.map(groups, fn group -> length(group.rows) end))
 Enum.product_by(groups, fn group -> length(group.rows) end)
 ```
 
+### `Enum.group_by/2` and counting groups -> `Enum.frequencies_by/2`
+
+When `Map.new/2` only replaces each group from `Enum.group_by/2` with its size, Quokka rewrites
+the pair to `Enum.frequencies_by/2`, which counts without building the intermediate lists.
+The collector must keep the key unchanged and pair it with `length(group)`, `Kernel.length(group)`, or `Enum.count(group)`.
+Collectors that inspect or transform the group, and `Enum.group_by/3`, are left alone.
+
+This rewrite assumes the key function is pure and does not depend on invocation order.
+`Enum.group_by/2` invokes it in reverse input order, while `Enum.frequencies_by/2` invokes it
+in forward input order.
+
+```elixir
+# Before
+seats
+|> Enum.group_by(& &1.product_id)
+|> Map.new(fn {product_id, seats} -> {product_id, length(seats)} end)
+# Styled
+Enum.frequencies_by(seats, & &1.product_id)
+
+# Before
+Map.new(Enum.group_by(seats, & &1.product_id), fn {id, group} -> {id, Enum.count(group)} end)
+# Styled
+Enum.frequencies_by(seats, & &1.product_id)
+```
+
 ### `Enum.reduce` rewrites to purpose-built functions
 
 Quokka rewrites `Enum.reduce/2,3` calls whose reducer simply adds the two arguments to `Enum.sum/1`. This covers anonymous functions (with operands in either order), `&(&1 + &2)` captures, and `&+/2` / `&Kernel.+/2` captures. For `Enum.reduce/3`, the accumulator must be the literal integer `0` (so `0.0` is left alone to preserve float typing on empty enums). This holds in pipe position too: `enum |> Enum.reduce(acc, &+/2)` with a non-zero accumulator is left unchanged.
@@ -364,6 +405,8 @@ list |> Enum.map(&String.upcase/1)
 ## Filter count
 
 This addresses [`Credo.Check.Refactor.FilterCount`](https://hexdocs.pm/credo/Credo.Check.Refactor.FilterCount.html). This is not configurable.
+
+`Enum.filter/2` followed by `length/1` or `Kernel.length/1` is also rewritten to `Enum.count/2`.
 
 ```elixir
 [1, 2, 3, 4, 5]

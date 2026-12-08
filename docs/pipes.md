@@ -57,13 +57,25 @@ foo
 |> ...
 ```
 
-Only the very first step is folded in this way; a `Kernel` operator later in the chain is left alone.
+Normally, only the very first step is folded in this way; a `Kernel` operator later in a longer chain is left alone.
 
 ```elixir
 # Left as-is:
 a
 |> b()
 |> Kernel.++(c)
+|> d()
+```
+
+There is one exception: if a chain has exactly two pipe operators and ends in a binary `Kernel` operator, Quokka first unpipes the function call and then folds the operator. This rewrite does not depend on a Credo check, though explicit `piped_functions` exclusions still apply.
+
+```elixir
+list
+|> Enum.sum_by(& &1.amount)
+|> Kernel./(@divisor)
+
+# Styled:
+Enum.sum_by(list, & &1.amount) / @divisor
 ```
 
 ### Add parenthesis to function calls in pipes
@@ -138,6 +150,11 @@ a |> Enum.filter(filterer) |> Enum.count() |> ...
 # Styled:
 a |> Enum.count(filterer) |> ...
 
+# filter |> length => count(filter)
+a |> Enum.filter(filterer) |> length() |> ...
+# Styled:
+a |> Enum.count(filterer) |> ...
+
 # drop |> take => slice
 # Only applied when both arguments are non-negative integer literals.
 # Variables and negative literals are left alone, since Enum.drop/Enum.take
@@ -151,6 +168,17 @@ a |> Enum.slice(2, 5) |> ...
 a |> Enum.map(mapper) |> Enum.join(joiner) |> ...
 # Styled:
 a |> Enum.map_join(joiner, mapper) |> ...
+
+# zip |> map => zip_with
+# Only applied when every clause of the mapper destructures a 2-tuple.
+# A mapper that just forwards both elements to a named function becomes a capture.
+a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end) |> ...
+# Styled:
+a |> Enum.zip_with(b, &f/2) |> ...
+
+a |> Enum.zip(b) |> Enum.map(fn {x, y} -> x + y end) |> ...
+# Styled:
+a |> Enum.zip_with(b, fn x, y -> x + y end) |> ...
 
 # Enum.map/Stream.map |> sum => sum_by (Elixir 1.18+)
 a |> Enum.map(mapper) |> Enum.sum() |> ...
@@ -176,14 +204,22 @@ mapping |> Map.values() |> Enum.map(mapper) |> Enum.product() |> ...
 # Styled:
 mapping |> Enum.product_by(fn {_, value} -> mapper.(value) end) |> ...
 
+# group_by |> Map.new(count each group) => frequencies_by
+# Only applied when the collector keeps the key and pairs it with `length(group)` or `Enum.count(group)`.
+a |> Enum.group_by(key_fun) |> Map.new(fn {k, v} -> {k, length(v)} end) |> ...
+# Styled:
+a |> Enum.frequencies_by(key_fun) |> ...
+
 # Enum.map |> X.new() => X.new(mapper)
 # where X is one of: Map, MapSet, Keyword
+# Disabled by exclude: [:inefficient_functions]; also applies to Stream.map.
 a |> Enum.map(mapper) |> Map.new() |> ...
 # Styled:
 a |> Map.new(mapper) |> ...
 
 # Enum.map |> Enum.into(empty_collectable) => X.new(mapper)
 # Where empty_collectable is one of `%{}`, `Map.new()`, `Keyword.new()`, `MapSet.new()`
+# Disabled by exclude: [:inefficient_functions]; also applies to Stream.map.
 # Given:
 a |> Enum.map(mapper) |> Enum.into(%{}) |> ...
 # Styled:
@@ -324,4 +360,22 @@ Repo.insert(changeset)
 # from is excluded, so this stays as-is
 from(f in Foo, where: f.id == ^id)
 |> Repo.all()
+```
+
+## Chained Map.put calls
+
+Consecutive `Map.put/3` calls with distinct atom keys become one `Map.merge/2` call.
+Values retain their original order. Puts with dynamic keys are not combined, and a key is never merged past a later put of the same key.
+Disable with `exclude: [:inefficient_functions]`.
+
+```elixir
+details
+|> Map.put(:discount, prefill_discount(details.coupon_id))
+|> Map.put(:invoice, Checkout.preview_recurring_invoice(ext_id))
+
+# Styled (with the single-pipe rewrite enabled):
+Map.merge(details, %{
+  discount: prefill_discount(details.coupon_id),
+  invoice: Checkout.preview_recurring_invoice(ext_id)
+})
 ```

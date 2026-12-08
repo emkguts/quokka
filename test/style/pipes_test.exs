@@ -21,6 +21,83 @@ defmodule Quokka.Style.PipesTest do
     :ok
   end
 
+  describe "chained Map.put" do
+    test "merges consecutive puts" do
+      assert_style(
+        "details |> Map.put(:discount, discount()) |> Map.put(:invoice, invoice())",
+        "Map.merge(details, %{discount: discount(), invoice: invoice()})"
+      )
+
+      assert_style(
+        "data |> prepare() |> Map.put(:a, one()) |> Map.put(:b, two()) |> Map.put(:c, three()) |> finish()",
+        "data |> prepare() |> Map.merge(%{a: one(), b: two(), c: three()}) |> finish()"
+      )
+    end
+
+    test "wraps keyword list values in brackets" do
+      assert_style(
+        """
+        data
+        |> prepare()
+        |> Map.put(:a, 1)
+        |> Map.put(:opts, enabled: true)
+        """,
+        """
+        data
+        |> prepare()
+        |> Map.merge(%{a: 1, opts: [enabled: true]})
+        """
+      )
+
+      assert_style(
+        "data |> Map.put(:opts, enabled: true, limit: 10) |> Map.put(:a, 1)",
+        "Map.merge(data, %{opts: [enabled: true, limit: 10], a: 1})"
+      )
+    end
+
+    test "leaves duplicate and dynamic keys alone" do
+      assert_style("data |> Map.put(:a, one()) |> Map.put(:a, two())")
+      assert_style("data |> Map.put(key, one()) |> Map.put(:a, two())")
+    end
+
+    test "merges only the puts before a repeated key" do
+      assert_style(
+        "data |> Map.put(:a, one()) |> Map.put(:b, two()) |> Map.put(:a, three())",
+        "data |> Map.merge(%{a: one(), b: two()}) |> Map.put(:a, three())"
+      )
+    end
+
+    test "does not combine across intervening calls" do
+      assert_style("data |> Map.put(:a, one()) |> transform() |> Map.put(:b, two())")
+    end
+
+    test "moves comments between puts above the merge" do
+      assert_style(
+        """
+        data
+        # c1
+        |> Map.put(:a, 1)
+        # c2
+        |> Map.put(:b, 2)
+        |> foo()
+        """,
+        """
+        data
+        # c1
+        # c2
+        |> Map.merge(%{a: 1, b: 2})
+        |> foo()
+        """
+      )
+    end
+
+    test "is disabled when inefficient function rewrites are excluded" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      assert_style("data |> Map.put(:a, one()) |> Map.put(:b, two())")
+    end
+  end
+
   describe "big picture" do
     test "unnests multiple steps" do
       assert_style("f(g(h(x))) |> j()", "x |> h() |> g() |> f() |> j()")
@@ -1053,7 +1130,7 @@ defmodule Quokka.Style.PipesTest do
     end
 
     test "reverse/Kernel.++" do
-      assert_style("a |> Enum.reverse(bar) |> Kernel.++(foo)")
+      assert_style("a |> Enum.reverse(bar) |> Kernel.++(foo)", "Enum.reverse(a, bar) ++ foo")
       assert_style("a |> Enum.reverse() |> Kernel.++(foo)", "Enum.reverse(a, foo)")
 
       assert_style(
@@ -1168,12 +1245,65 @@ defmodule Quokka.Style.PipesTest do
       assert_style("a |> Kernel.+() |> c()", "+a |> c()")
     end
 
-    test "only folds a Kernel op when it's the first function in the pipe" do
+    test "only folds a later Kernel op at the end of an exact two-step pipe" do
       stub(Quokka.Config, :single_pipe_flag?, fn -> false end)
 
-      # later in the chain, the lhs is itself a pipe, so folding would change semantics
-      assert_style("a |> b() |> Kernel.++(c)")
+      assert_style("a |> b() |> Kernel.++(c)", "b(a) ++ c")
       assert_style("a |> b() |> Kernel.++(c) |> d()")
+    end
+
+    test "folds a two-step pipe ending in a Kernel infix operator" do
+      assert_style(
+        "list |> Enum.sum_by(& &1.amount) |> Kernel./(@divisor)",
+        "Enum.sum_by(list, & &1.amount) / @divisor"
+      )
+
+      assert_style(
+        "list |> Enum.map(fn x -> x / 100 end) |> Kernel.*(1.6)",
+        "Enum.map(list, fn x -> x / 100 end) * 1.6"
+      )
+
+      for op <- [
+            "++",
+            "--",
+            "&&",
+            "||",
+            "in",
+            "-",
+            "*",
+            "+",
+            "/",
+            ">",
+            "<",
+            "<=",
+            ">=",
+            "==",
+            "and",
+            "or",
+            "!=",
+            "!==",
+            "===",
+            "<>"
+          ] do
+        assert_style("a |> b() |> Kernel.#{op}(c)", "b(a) #{op} c")
+      end
+    end
+
+    test "only folds an infix operator at the end of an exact two-step pipe" do
+      assert_style("a |> b() |> Kernel.++(c) |> d()")
+      assert_style("a |> b() |> c() |> Kernel.++(d)")
+      assert_style("a |> b() |> Kernel.-()")
+      assert_style("a |> b() |> Kernel.!()")
+    end
+
+    test "two-step infix folding does not depend on SinglePipe" do
+      stub(Quokka.Config, :single_pipe_flag?, fn -> false end)
+      assert_style("a |> b() |> Kernel.++(c)", "b(a) ++ c")
+    end
+
+    test "two-step infix folding respects piped function exclusions" do
+      stub(Quokka.Config, :piped_function_exclusions, fn -> [:b] end)
+      assert_style("a |> b() |> Kernel.++(c)")
     end
 
     test "folded single pipe gets unpiped when single pipe rewriting is enabled" do
@@ -1237,6 +1367,53 @@ defmodule Quokka.Style.PipesTest do
 
         stub(Quokka.Config, :block_pipe_flag?, fn -> false end)
       end
+    end
+
+    test "filter/length" do
+      for counter <- ["length()", "Kernel.length()", "length", "Kernel.length"] do
+        assert_style(
+          "a |> Enum.filter(fun) |> #{counter}",
+          "Enum.count(a, fun)"
+        )
+
+        assert_style(
+          "a |> Enum.filter(fun) |> #{counter} |> IO.puts()",
+          "a |> Enum.count(fun) |> IO.puts()"
+        )
+
+        assert_style(
+          "a |> b() |> Enum.filter(fun) |> #{counter}",
+          "a |> b() |> Enum.count(fun)"
+        )
+
+        # Stream.filter returns a stream, which length/1 cannot count.
+        assert_style(
+          "a |> Stream.filter(fun) |> #{counter}",
+          "a |> Stream.filter(fun) |> #{String.trim_trailing(counter, "()")}()"
+        )
+      end
+
+      assert_style("a |> Enum.filter(fun) |> MyModule.length()")
+      assert_style("a |> Enum.filter(fun) |> MyModule.length", "a |> Enum.filter(fun) |> MyModule.length()")
+      assert_style("a |> Enum.filter(fun) |> length(arg)")
+    end
+
+    test "filter/length followed by a comparison" do
+      assert_style(
+        """
+        defp has_multiple_transcript_fields?(fields) do
+          fields
+          |> Enum.filter(fn field -> field.source == :variable and field.variable == "transcript" end)
+          |> length()
+          |> Kernel.>(1)
+        end
+        """,
+        """
+        defp has_multiple_transcript_fields?(fields) do
+          Enum.count(fields, fn field -> field.source == :variable and field.variable == "transcript" end) > 1
+        end
+        """
+      )
     end
 
     test "drop/take => slice" do
@@ -1570,6 +1747,273 @@ defmodule Quokka.Style.PipesTest do
       assert_style("mapping |> Map.values() |> Enum.sum_by(mapper)")
     end
 
+    test "zip/map rewrites to zip_with with a capture when the body just calls a function" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        results
+        |> Enum.zip(refs)
+        |> Enum.map(fn {result, ref} -> email_result(result, ref) end)
+        """,
+        "Enum.zip_with(results, refs, &email_result/2)"
+      )
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, y} -> Mod.fun(x, y) end)",
+        "Enum.zip_with(a, b, &Mod.fun/2)"
+      )
+    end
+
+    test "zip/map rewrites to zip_with with a two-arity fn otherwise" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, y} -> x + y end)",
+        "Enum.zip_with(a, b, fn x, y -> x + y end)"
+      )
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, y} -> match?(x, y) end)",
+        "Enum.zip_with(a, b, fn x, y -> match?(x, y) end)"
+      )
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(y, x) end)",
+        "Enum.zip_with(a, b, fn x, y -> f(y, x) end)"
+      )
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y, 1) end)",
+        "Enum.zip_with(a, b, fn x, y -> f(x, y, 1) end)"
+      )
+
+      assert_style(
+        "a |> Enum.zip(b) |> Enum.map(fn {x, x} -> f(x, x) end)",
+        "Enum.zip_with(a, b, fn x, x -> f(x, x) end)"
+      )
+
+      assert_style(
+        """
+        a
+        |> Enum.zip(b)
+        |> Enum.map(fn
+          {x, nil} when is_integer(x) -> x
+          {_, y} -> y
+        end)
+        """,
+        """
+        Enum.zip_with(a, b, fn
+          x, nil when is_integer(x) -> x
+          _, y -> y
+        end)
+        """
+      )
+    end
+
+    test "zip/map rewrites within a longer pipe chain" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        a
+        |> foo()
+        |> Enum.zip(b)
+        |> Enum.map(fn {x, y} -> f(x, y) end)
+        |> bar()
+        """,
+        """
+        a
+        |> foo()
+        |> Enum.zip_with(b, &f/2)
+        |> bar()
+        """
+      )
+    end
+
+    test "zip/map preserves a multiline mapper and its comments" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        results
+        |> foo()
+        |> Enum.zip(refs)
+        |> Enum.map(fn {result, ref} ->
+          # build the result
+          x = email_result(result, ref)
+          y(x)
+        end)
+        |> bar()
+        """,
+        """
+        results
+        |> foo()
+        |> Enum.zip_with(refs, fn result, ref ->
+          # build the result
+          x = email_result(result, ref)
+          y(x)
+        end)
+        |> bar()
+        """
+      )
+    end
+
+    test "zip/map leaves mappers it can't safely rewrite alone" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style("a |> Enum.zip(b) |> Enum.map(&f/1)")
+      assert_style("a |> Enum.zip(b) |> Enum.map(fn pair -> f(pair) end)")
+      assert_style("a |> Enum.zip(b) |> Enum.map(fn {x, y, z} -> f(x, y, z) end)")
+      assert_style("a |> Enum.zip(b) |> Enum.map(mapper)")
+      assert_style("a |> Stream.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)")
+      assert_style("a |> Enum.zip(b) |> Stream.map(fn {x, y} -> f(x, y) end)")
+      assert_style("a |> Enum.zip() |> Enum.map(fn {x, y} -> f(x, y) end)")
+      assert_style("[[1, 2], [3, 4], [5, 6]] |> Enum.zip() |> Enum.map(fn {x, y, z} -> f(x, y) end)")
+
+      assert_style("""
+      a
+      |> Enum.zip(b)
+      |> Enum.map(fn
+        {x, y} -> f(x, y)
+        pair -> pair
+      end)
+      """)
+    end
+
+    test "group_by/Map.new counting groups rewrites to frequencies_by" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        seats
+        |> Enum.group_by(& &1.product_id)
+        |> Map.new(fn {product_id, seats} -> {product_id, length(seats)} end)
+        """,
+        "Enum.frequencies_by(seats, & &1.product_id)"
+      )
+
+      assert_style(
+        "seats |> Enum.group_by(& &1.product_id) |> Map.new(fn {k, v} -> {k, Enum.count(v)} end)",
+        "Enum.frequencies_by(seats, & &1.product_id)"
+      )
+
+      assert_style(
+        """
+        seats
+        |> foo()
+        |> Enum.group_by(&key/1)
+        |> Map.new(fn {k, v} -> {k, length(v)} end)
+        |> bar()
+        """,
+        """
+        seats
+        |> foo()
+        |> Enum.frequencies_by(&key/1)
+        |> bar()
+        """
+      )
+    end
+
+    test "group_by/Map.new recognizes Kernel.length" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        "seats |> Enum.group_by(& &1.product_id) |> Map.new(fn {k, v} -> {k, Kernel.length(v)} end)",
+        "Enum.frequencies_by(seats, & &1.product_id)"
+      )
+    end
+
+    test "group_by/Map.new preserves comments in a multiline mapper" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        seats
+        |> Enum.group_by(& &1.product_id)
+        |> Map.new(fn {k, v} ->
+          # note
+          {k, length(v)}
+        end)
+        """,
+        """
+        # note
+        Enum.frequencies_by(seats, & &1.product_id)
+        """
+      )
+    end
+
+    test "group_by/Map.new moves mapper comments above an assigned pipeline" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style(
+        """
+        before_call()
+
+        counts =
+          seats
+          |> Enum.group_by(& &1.product_id)
+          |> Map.new(fn {k, v} ->
+            # first note
+            # second note
+            {k, length(v)}
+          end)
+          |> finish()
+
+        after_call()
+        """,
+        """
+        before_call()
+
+        # first note
+        # second note
+        counts =
+          seats
+          |> Enum.frequencies_by(& &1.product_id)
+          |> finish()
+
+        after_call()
+        """
+      )
+    end
+
+    test "group_by/Map.new leaves collectors that do more than count alone" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> true end)
+
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {k, length(v) + 1} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {to_string(k), length(v)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {k, Enum.count(v, & &1.active)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {k, {length(v), v}} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {v, length(v)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, k} -> {k, length(k)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} when k > 1 -> {k, length(v)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, [_ | _] = v} -> {k, length(v)} end)")
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(&count_group/1)")
+      assert_style("seats |> Enum.group_by(& &1.id, & &1.name) |> Map.new(fn {k, v} -> {k, length(v)} end)")
+      assert_style("seats |> Stream.group_by(& &1.id) |> Map.new(fn {k, v} -> {k, length(v)} end)")
+
+      assert_style("""
+      seats
+      |> Enum.group_by(& &1.id)
+      |> Map.new(fn
+        {k, []} -> {k, 0}
+        {k, v} -> {k, length(v)}
+      end)
+      """)
+    end
+
+    test "group_by/Map.new respects the inefficient_functions exclusion" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      assert_style("seats |> Enum.group_by(& &1.id) |> Map.new(fn {k, v} -> {k, length(v)} end)")
+    end
+
+    test "zip/map respects the inefficient_functions exclusion" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      assert_style("a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)")
+    end
+
     test "map/sum preserves results for numeric mapper outputs" do
       if Version.match?(System.version(), ">= 1.18.0-dev") do
         enable_sum_by_rewrite()
@@ -1764,9 +2208,26 @@ defmodule Quokka.Style.PipesTest do
       end
     end
 
+    test "map/into and map/new respect the inefficient_functions exclusion" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      for enum <- ["Enum", "Stream"] do
+        assert_style("a |> #{enum}.map(b) |> Enum.into(%{})")
+        assert_style("a |> #{enum}.map(b) |> Enum.into(collectable)")
+        assert_style("a |> #{enum}.map(b) |> Enum.into(%{existing: value})")
+
+        for collectable <- ~W(Map Keyword MapSet) do
+          assert_style("a |> #{enum}.map(b) |> #{collectable}.new()")
+          assert_style("a |> #{enum}.map(b) |> Enum.into(#{collectable}.new())")
+          assert_style("a |> #{enum}.map(b) |> #{collectable}.new() |> finish()")
+          assert_style("a |> #{enum}.map(b) |> Enum.into(#{collectable}.new()) |> finish()")
+        end
+      end
+    end
+
     test "map/new" do
-      for collectable <- ~W(Map Keyword MapSet), new = "#{collectable}.new" do
-        assert_style("a |> Enum.map(b) |> #{new}()", "#{new}(a, b)")
+      for collectable <- ~W(Map Keyword MapSet), enum <- ~W(Enum Stream), new = "#{collectable}.new" do
+        assert_style("a |> #{enum}.map(b) |> #{new}()", "#{new}(a, b)")
       end
     end
 
@@ -2124,6 +2585,97 @@ defmodule Quokka.Style.PipesTest do
       assert_style(
         "foo |> Keyword.delete(key1) |> Keyword.drop([key2, key3]) |> Keyword.delete(key4) |> Keyword.drop([key5, key6]) |> bar()",
         "foo |> Keyword.drop([key1, key2, key3, key4, key5, key6]) |> bar()"
+      )
+    end
+
+    test "Map/Keyword delete/drop chains stay intact when inefficient_functions is excluded" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      for mod <- ["Map", "Keyword"] do
+        assert_style("foo |> #{mod}.delete(:a) |> #{mod}.delete(:b)")
+        assert_style("foo |> #{mod}.delete(:a) |> #{mod}.drop([:b, :c])")
+        assert_style("foo |> #{mod}.drop([:a, :b]) |> #{mod}.delete(:c)")
+        assert_style("foo |> #{mod}.drop([:a, :b]) |> #{mod}.drop([:c, :d])")
+      end
+    end
+  end
+
+  describe "Kernel operator folding edge cases" do
+    test "chained leading Kernel operators fold in a single pass and validate arity" do
+      assert_style("1 |> Kernel.+(2) |> Kernel.*(3)", "(1 + 2) * 3")
+      assert_style("1 |> then(&(&1 + 2)) |> Kernel.*(3)", "(1 + 2) * 3")
+      assert_style("a |> Kernel.++()", "Kernel.++(a)")
+    end
+
+    test "Kernel operator folding preserves comments in multiline expressions" do
+      assert_style(
+        """
+        list
+        |> Enum.map(fn x ->
+          # important comment
+          y = x * 2
+          y + 1
+        end)
+        |> Kernel.++(other)
+        """,
+        """
+        Enum.map(list, fn x ->
+          # important comment
+          y = x * 2
+          y + 1
+        end) ++ other
+        """
+      )
+
+      assert_style("""
+      [
+        # comment in lhs
+        1,
+        2
+      ]
+      |> Kernel.++([3])
+      |> bar()
+      |> baz()
+      """)
+    end
+
+    test "does not fold Kernel ops or bare length/1 when Kernel imports are restricted" do
+      assert_style("""
+      defmodule CustomOps do
+        import Kernel, except: [+: 2, length: 1]
+
+        def a + b, do: {a, b}
+        def length(_), do: 42
+
+        def run(xs) do
+          a = 1 |> Kernel.+(2) |> Kernel.*(3)
+          b = xs |> Enum.filter(&is_integer/1) |> length()
+          {a, b}
+        end
+      end
+      """)
+    end
+
+    test "then captures preserve local operators when Kernel imports are restricted" do
+      assert_style(
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: x |> then(&(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """,
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: then(x, &(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """
       )
     end
   end

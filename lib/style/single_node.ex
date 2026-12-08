@@ -106,16 +106,55 @@ defmodule Quokka.Style.SingleNode do
   #     Kernel./(total, size)  =>  total / size
   #     Kernel.-(x)            =>  -x
   #
-  # Piped `Kernel` ops (`a |> Kernel.++(b)`) are intentionally left alone.
+  # Piped `Kernel` ops (`a |> Kernel.++(b)`) and modules restricting `Kernel` imports
+  # (`import Kernel, except: ...` / `only: ...`) are intentionally left alone.
   def run({{{:., _, [{:__aliases__, _, [:Kernel]}, op]}, meta, args}, _} = zipper, ctx) when op in @kernel_ops do
-    if piped_rhs?(zipper) or not valid_kernel_arity?(op, args) do
+    if piped_rhs?(zipper) or not valid_kernel_arity?(op, args) or Style.kernel_import_restricted?(zipper) do
       {:cont, zipper, ctx}
     else
       {:cont, Zipper.replace(zipper, {op, [line: meta[:line]], args}), ctx}
     end
   end
 
+  # The mapper disappears in this rewrite, so move its comments above the resulting call.
+  def run(
+        {{{:., _, [{:__aliases__, _, [:Map]}, :new]}, _,
+          [{{:., _, [{:__aliases__, _, [:Enum]}, :group_by]}, _, [_, _]}, mapper]} = node, meta},
+        ctx
+      ) do
+    styled = style(node)
+
+    comments =
+      if styled == node,
+        do: ctx.comments,
+        else: Style.move_comments_before(ctx.comments, mapper, Style.statement_line({node, meta}))
+
+    {:cont, {styled, meta}, %{ctx | comments: comments}}
+  end
+
+  # `String.starts_with?(s, "a") or String.starts_with?(s, "b")` => `String.starts_with?(s, ["a", "b"])`
+  # Same for `String.ends_with?/2` and `String.contains?/2`, and for `||` chains.
+  # Handled in `run/2` so we skip nodes already traversed as part of an enclosing `or`/`||` chain,
+  # keeping traversal O(N) on long boolean chains.
+  def run({{op, _, [_, _]} = node, meta} = zipper, ctx) when op in [:or, :||] do
+    if Quokka.Config.inefficient_function_rewrites?() and not parent_in_or_chain?(zipper) do
+      {:cont, {merge_string_affix_checks(node), meta}, ctx}
+    else
+      {:cont, zipper, ctx}
+    end
+  end
+
   def run({node, meta}, ctx), do: {:cont, {style(node), meta}, ctx}
+
+  # True when `zipper`'s focused `or`/`||` node was already flattened into an enclosing `or`/`||`
+  # chain (either as any left child of an `or`/`||`, or as the right child of the same operator).
+  defp parent_in_or_chain?({{op, _, _} = node, _} = zipper) do
+    case Zipper.up(zipper) do
+      {{parent_op, _, [^node, _rhs]}, _} when parent_op in [:or, :||] -> true
+      {{^op, _, [_lhs, ^node]}, _} -> true
+      _ -> false
+    end
+  end
 
   # True when the focused node is the right-hand side of a pipe (`lhs |> focused`).
   defp piped_rhs?(zipper) do
@@ -257,7 +296,18 @@ defmodule Quokka.Style.SingleNode do
   # Enum.into(enum, empty_map[, ...]) => Map.new(enum[, ...])
   defp style({{:., _, [{:__aliases__, _, [:Enum]}, :into]} = into, m, [enum, collectable | rest]} = node) do
     if replacement = replace_into(into, collectable, rest),
-      do: {replacement, m, [enum | rest]},
+      do: style({replacement, m, [enum | rest]}),
+      else: node
+  end
+
+  # Map.new(Enum.map(enum, mapper)) => Map.new(enum, mapper)
+  defp style(
+         {{:., _, [{_, _, [collectable]}, :new]} = new, m, [{{:., _, [{_, _, [enum]}, :map]}, mm, [items, mapper]}]} =
+           node
+       )
+       when collectable in [:Map, :Keyword, :MapSet] and enum in [:Enum, :Stream] do
+    if Quokka.Config.inefficient_function_rewrites?(),
+      do: {new, Keyword.put(mm, :line, m[:line]), [items, mapper]},
       else: node
   end
 
@@ -429,6 +479,16 @@ defmodule Quokka.Style.SingleNode do
   # `Enum.reverse(foo) ++ bar` => `Enum.reverse(foo, bar)`
   defp style({:++, _, [{{:., _, [{_, _, [:Enum]}, :reverse]} = reverse, r_meta, [lhs]}, rhs]}),
     do: {reverse, r_meta, [lhs, rhs]}
+
+  # `Map.new(Enum.group_by(enum, key_fun), fn {k, v} -> {k, length(v)} end)` => `Enum.frequencies_by(enum, key_fun)`
+  defp style(
+         {{:., _, [{:__aliases__, _, [:Map]}, :new]}, _,
+          [{{:., dm, [{:__aliases__, _, [:Enum]} = enum, :group_by]}, gm, [_, _] = args}, mapper]} = node
+       ) do
+    if Quokka.Config.inefficient_function_rewrites?() and Style.group_counting_mapper?(mapper),
+      do: {{:., dm, [enum, :frequencies_by]}, gm, args},
+      else: node
+  end
 
   # `Enum.sum(Enum.map(enum, mapper))` => `Enum.sum_by(enum, mapper)`
   # `Enum.product(Enum.map(enum, mapper))` => `Enum.product_by(enum, mapper)`
@@ -705,46 +765,82 @@ defmodule Quokka.Style.SingleNode do
     end
   end
 
-  # `String.starts_with?(s, "a") or String.starts_with?(s, "b")` => `String.starts_with?(s, ["a", "b"])`
-  # Same for `String.ends_with?/2` and `String.contains?/2`, and for `||` chains. All three accept a
-  # list of patterns, so collapsing an `or`-chain of checks against the same subject into a single
-  # call is more efficient and more readable. Only literal search arguments are combined; a variable
-  # might be a string or a list, so we leave it.
-  defp style({op, _, [_, _]} = node) when op in [:or, :||] do
-    if Quokka.Config.inefficient_function_rewrites?(),
-      do: merge_string_affix_checks(node),
-      else: node
-  end
-
   defp style(node), do: node
 
-  defp merge_string_affix_checks({op, m, _} = node) when op in [:or, :||] do
-    operands = flatten_or(node)
+  # Collapses adjacent `String.{starts_with?,ends_with?,contains?}` checks in `or`/`||` chains while
+  # preserving exact operator boundaries (`or` vs `||`) between non-merged operands so mixed chains
+  # like `(x || y) or String.starts_with?(s, "a") or String.starts_with?(s, "b")` never change `||` to `or`.
+  defp merge_string_affix_checks({op, _, [_, _]} = node) when op in [:or, :||] do
+    {first, edges} = flatten_or(node, [])
 
-    merged =
-      operands
-      |> Enum.reduce([], fn operand, acc ->
-        with [prev | rest] <- acc,
-             {fun, subject, searches} <- string_affix_check(operand),
+    {merged_rev, changed?} =
+      Enum.reduce(edges, {[{nil, nil, first}], false}, fn {edge_op, edge_meta, operand}, {acc, changed?} ->
+        [{prev_op, prev_meta, prev} | rest] = acc
+
+        with {fun, subject, searches} <- string_affix_check(operand),
              {^fun, prev_subject, prev_searches} <- string_affix_check(prev),
              true <- Style.without_meta(subject) == Style.without_meta(prev_subject) do
-          [combine_affix_check(prev, prev_searches ++ searches) | rest]
+          {[{prev_op, prev_meta, combine_affix_check(prev, prev_searches ++ searches)} | rest], true}
         else
-          _ -> [operand | acc]
+          _ -> {[{edge_op, edge_meta, operand} | acc], changed?}
         end
       end)
-      |> Enum.reverse()
 
-    if length(merged) == length(operands) do
-      node
+    if changed? do
+      [{nil, nil, head} | tail] = Enum.reverse(merged_rev)
+      Enum.reduce(tail, head, fn {edge_op, edge_meta, operand}, acc -> {edge_op, edge_meta, [acc, operand]} end)
     else
-      [first | rest] = merged
-      Enum.reduce(rest, first, fn operand, acc -> {op, m, [acc, operand]} end)
+      node
     end
   end
 
-  defp flatten_or({op, _, [lhs, rhs]}) when op in [:or, :||], do: flatten_or(lhs) ++ flatten_or(rhs)
-  defp flatten_or(node), do: [node]
+  # Flattens the left spine of `or`/`||` in O(N) using an accumulator, preserving each edge's `{op, meta}`.
+  # Same-operator right children (`a or (b or c)`) are associative and flattened; mixed-operator right
+  # children (`a || (b or c)`) are only collapsed if the entire right subtree simplifies to a single
+  # affix check (guaranteed boolean, safe to attach to the outer chain).
+  defp flatten_or({op, m, [lhs, rhs]}, acc) when op in [:or, :||] do
+    acc =
+      case rhs do
+        {^op, _, [_, _]} ->
+          flatten_or_same(rhs, op, m, acc)
+
+        {other_op, _, [_, _]} when other_op in [:or, :||] ->
+          case collapse_affix_chain(rhs) do
+            {:ok, single_check} -> [{op, m, single_check} | acc]
+            :error -> [{op, m, rhs} | acc]
+          end
+
+        _ ->
+          [{op, m, rhs} | acc]
+      end
+
+    flatten_or(lhs, acc)
+  end
+
+  defp flatten_or(first, acc), do: {first, acc}
+
+  defp flatten_or_same({op, m, [lhs, rhs]}, op, outer_m, acc) do
+    acc = flatten_or_same(rhs, op, m, acc)
+    flatten_or_same(lhs, op, outer_m, acc)
+  end
+
+  defp flatten_or_same(node, op, m, acc), do: [{op, m, node} | acc]
+
+  defp collapse_affix_chain(node) do
+    if all_affix_checks?(node) do
+      case merge_string_affix_checks(node) do
+        {op, _, [_, _]} when op in [:or, :||] -> :error
+        single -> {:ok, single}
+      end
+    else
+      :error
+    end
+  end
+
+  defp all_affix_checks?({op, _, [lhs, rhs]}) when op in [:or, :||],
+    do: all_affix_checks?(lhs) and all_affix_checks?(rhs)
+
+  defp all_affix_checks?(node), do: not is_nil(string_affix_check(node))
 
   # Returns `{fun, subject, search_nodes}` for a `String.starts_with?/2`, `String.ends_with?/2`, or
   # `String.contains?/2` call whose second argument is a string literal or a list of string
@@ -887,7 +983,7 @@ defmodule Quokka.Style.SingleNode do
        when is_atom(acc) and acc != :_ do
     {stmts, last} = split_reduce_body(body)
 
-    if !references_var?(stmts, acc) do
+    if !references_var?(item, acc) and !references_var?(stmts, acc) do
       rebuild = fn new_last -> {:fn, fn_meta, [{:->, arrow_meta, [[item], join_reduce_body(stmts, new_last)]}]} end
       classify_reduce(init, item, acc, stmts, last, rebuild)
     end
