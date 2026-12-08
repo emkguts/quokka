@@ -99,6 +99,16 @@ defmodule Quokka.Style.TestsTest do
     end
   end
 
+  describe "stacked negations" do
+    test "are all removed in a single pass" do
+      assert_style "assert !!x()", "assert x()"
+      assert_style "refute !!x()", "refute x()"
+      assert_style "assert not (not (not x()))", "refute x()"
+      assert_style "refute not (not (not x()))", "assert x()"
+      assert_style "assert !(!x())", "assert x()"
+    end
+  end
+
   # TODO: These test cases are commented out because the transformations
   # are not semantically equivalent (see lib/style/tests.ex for details).
   # May bring these back in the future somehow, because most of the time,
