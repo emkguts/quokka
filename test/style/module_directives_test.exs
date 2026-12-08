@@ -483,6 +483,9 @@ defmodule Quokka.Style.ModuleDirectivesTest do
     end
 
     test "groups directives in order" do
+      # `alias C.C` and `alias A.A` are each written twice. The second of each resolves through the
+      # first (`C` is already `C.C`), so Elixir ends the block with `C` as `C.C.C` and `A` as `A.A.A`.
+      # `require C` sits between the two `alias C.C` lines, so it means `C.C`.
       assert_style(
         """
         defmodule Foo do
@@ -540,13 +543,13 @@ defmodule Quokka.Style.ModuleDirectivesTest do
           import A.A
           import C
 
-          alias A.A
-          alias C.C
+          alias A.A.A
+          alias C.C.C
           alias D.D
 
           require B
-          require C
           require Elixir.A
+          require Elixir.C.C
 
           def c(x), do: y
 
@@ -1113,6 +1116,8 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         """
       )
 
+      # `require Bar, as: MyBar` binds `MyBar`, but the later `alias Other.MyBar` rebinds it. Below the
+      # alias block, `as: MyBar` would override `alias Other.MyBar`, so it's dropped.
       assert_style(
         """
         defmodule M do
@@ -1127,7 +1132,7 @@ defmodule Quokka.Style.ModuleDirectivesTest do
           alias Baz.Bar
           alias Other.MyBar
 
-          require Foo.Bar, as: MyBar
+          require Foo.Bar
         end
         """
       )
@@ -1202,6 +1207,198 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         defmodule M do
           alias B.B
           alias Elixir.B.B.C
+        end
+        """
+      )
+    end
+
+    test "expands an alias whose leading segment is already aliased to that same path" do
+      # After `alias A.A`, `A` means `A.A`, so `A.A` means `A.A.A`
+      assert_style(
+        """
+        alias A.A
+        alias A.A
+        """,
+        """
+        alias A.A.A
+        """
+      )
+
+      assert_style(
+        """
+        alias A.A
+        alias A, as: B
+        """,
+        """
+        alias A.A
+        alias Elixir.A.A, as: B
+        """
+      )
+
+      assert_style(
+        """
+        alias A.C, as: A
+        alias A.C
+        """,
+        """
+        alias A.C, as: A
+        alias Elixir.A.C.C
+        """
+      )
+
+      assert_style(
+        """
+        alias A.A
+        alias A.A.{C.A, C.C}
+        alias C.B.B
+        """,
+        """
+        alias A.A.A.C.A
+        alias Elixir.A.A.A.C.C
+        alias Elixir.A.A.A.C.C.B.B
+        """
+      )
+    end
+
+    test "drops a brace child shadowed by a later child before sorting when rewrite_multi_alias is false" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      # `Bar.Baz` and `Baz` both bind `Baz`; the later child wins
+      assert_style(
+        """
+        alias Foo.{Bar.Baz, Baz, Qux}
+        """,
+        """
+        alias Foo.{Baz, Qux}
+        """
+      )
+
+      assert_style(
+        """
+        alias B.C
+        alias C.{B.A, A}
+        """,
+        """
+        alias B.C
+        alias B.C.A
+        """
+      )
+    end
+
+    test "tracks the alias set up by require as:" do
+      # `require B, as: C` makes `C` mean `B`, so the later `alias C.B` means `alias B.B`
+      assert_style(
+        """
+        require B, as: C
+        alias C.B
+        """,
+        """
+        alias B.B
+
+        require Elixir.B, as: C
+        """
+      )
+
+      assert_style(
+        """
+        require Foo.Bar, as: Q
+        alias Q.Baz
+        """,
+        """
+        alias Foo.Bar.Baz
+
+        require Foo.Bar, as: Q
+        """
+      )
+
+      # A later alias rebinds the name, so `as:` is dropped rather than left to override it
+      assert_style(
+        """
+        require Foo.Bar, as: Bar
+        alias Baz.Bar
+        """,
+        """
+        alias Baz.Bar
+
+        require Foo.Bar
+        """
+      )
+
+      assert_style(
+        """
+        require C, as: B
+        alias A.C
+        alias B.B.A, as: B
+        """,
+        """
+        alias A.C
+        alias Elixir.C.B.A, as: B
+
+        require Elixir.C
+        """
+      )
+
+      # Requires are sorted, so a path through a `require ..., as:` name is expanded
+      assert_style(
+        """
+        require X, as: Y
+        require Y.Z
+        """,
+        """
+        require X, as: Y
+        require X.Z
+        """
+      )
+    end
+
+    test "resolves aliases and requires through __MODULE__-relative aliases" do
+      assert_style(
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Schemas
+          alias Schemas.User
+          alias Other.Schemas
+        end
+        """,
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Schemas.User
+          alias Other.Schemas
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.{Repo, Schemas}
+          require Schemas.User
+          alias Other.Schemas
+        end
+        """,
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Repo
+          alias Other.Schemas
+
+          require __MODULE__.Schemas.User
+        end
+        """
+      )
+    end
+
+    test "sorts brace children under a __MODULE__-relative namespace when not expanded" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      assert_style(
+        """
+        defmodule M do
+          alias __MODULE__.Schemas.{User, Post}
+        end
+        """,
+        """
+        defmodule M do
+          alias __MODULE__.Schemas.{Post, User}
         end
         """
       )
@@ -1341,13 +1538,15 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         """
       )
 
+      # `B.A` and `A` both bind `A`, and the later child wins. Sorting would put `B.A` last,
+      # so the shadowed `B.A` is dropped before sorting.
       assert_style(
         """
         alias Z.Z
         alias __MODULE__.{C, B.D, B.A, A}
         """,
         """
-        alias __MODULE__.{A, B.A, B.D, C}
+        alias __MODULE__.{A, B.D, C}
         alias Z.Z
         """
       )

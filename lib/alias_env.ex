@@ -28,6 +28,11 @@ defmodule Quokka.AliasEnv do
     put_multi(env, base, children)
   end
 
+  def define(env, {:alias, _, [{{:., _, [{:__MODULE__, _, _}, :{}]}, _, _}]} = ast),
+    do: define_module_relative(env, ast)
+
+  def define(env, {:alias, _, [{:__MODULE__, _, _} | _]} = ast), do: define_module_relative(env, ast)
+
   def define(env, {:alias, _, [{:__aliases__, _, aliases} | opts]}) do
     case bound_as(aliases, opts) do
       {:ok, as} -> define(env, aliases, as)
@@ -53,6 +58,11 @@ defmodule Quokka.AliasEnv do
     put_multi(env, base, children)
   end
 
+  def define_resolved(env, {:alias, _, [{{:., _, [{:__MODULE__, _, _}, :{}]}, _, _}]} = ast),
+    do: define_module_relative(env, ast)
+
+  def define_resolved(env, {:alias, _, [{:__MODULE__, _, _} | _]} = ast), do: define_module_relative(env, ast)
+
   def define_resolved(env, {:alias, _, [{:__aliases__, _, modules} | opts]}) do
     case bound_as(modules, opts) do
       {:ok, as} -> put_resolved(env, modules, as)
@@ -61,6 +71,27 @@ defmodule Quokka.AliasEnv do
   end
 
   def define_resolved(env, _ast), do: env
+
+  # `alias __MODULE__.{Foo, Bar}` and `alias __MODULE__, as: Mod` bind names to paths under the current
+  # module. Nothing can expand `__MODULE__` itself, so these are recorded as written.
+  defp define_module_relative(env, {:alias, _, [{{:., _, [{:__MODULE__, _, _} = mod, :{}]}, _, children}]}) do
+    put_multi(env, [mod], children)
+  end
+
+  defp define_module_relative(env, {:alias, _, [{:__MODULE__, _, _} = mod | opts]}) do
+    case alias_as_opt(opts) do
+      {:ok, as} -> Map.put(env, as, [mod])
+      _ -> env
+    end
+  end
+
+  @doc """
+  Whether two resolved paths name the same module. `__MODULE__` nodes carry line metadata, which is ignored.
+  """
+  def same_target?(a, b), do: comparable(a) == comparable(b)
+
+  defp comparable([{:__MODULE__, _, ctx} | rest]), do: [{:__MODULE__, [], ctx} | rest]
+  defp comparable(modules), do: modules
 
   defp put_multi(env, base, children) do
     Enum.reduce(children, env, fn
@@ -175,85 +206,101 @@ defmodule Quokka.AliasEnv do
   end
 
   @doc """
+  Returns `{:ok, name, target}` for `require Foo, as: Name`, which sets up an alias just like
+  `alias Foo, as: Name`. `target` is `Foo` resolved against `env`, the alias env at the require.
+  Returns `:none` for any other directive, or when the name or target isn't a static alias.
+  """
+  def require_as(env, {:require, _, [{:__aliases__, _, modules} | opts]}) do
+    case alias_as_opt(opts) do
+      {:ok, as} -> {:ok, as, canonical(do_expand(env, modules))}
+      _ -> :none
+    end
+  end
+
+  def require_as(_env, _ast), do: :none
+
+  @doc """
+  Records the aliases set up by any `require ..., as: Name` in `asts`.
+  """
+  def define_require_as(env, asts) when is_list(asts) do
+    Enum.reduce(asts, env, fn ast, env ->
+      case require_as(env, ast) do
+        {:ok, as, target} -> Map.put(env, as, target)
+        :none -> env
+      end
+    end)
+  end
+
+  defp canonical([:"Elixir" | canonical]) when canonical != [], do: canonical
+  defp canonical(modules), do: modules
+
+  @doc """
   Reconciles alias references in a directive that stays after `:alias` (such as `require`).
 
-  When moving a directive after the final alias block would change what a module path
-  resolves to (because an earlier alias was later shadowed, or a later alias shadows a
-  previously unaliased leading segment), resolves the path against `env_at_use` and
-  prefixes `Elixir.` if needed so it resolves identically under `final_env`.
+  Moving a directive below the final alias block can change what a module path resolves to:
+  an earlier alias may have been shadowed later, or a later alias may shadow a previously
+  unaliased leading segment. `final_envs` lists every alias env the directive can end up
+  under. That is the env the alias block leaves, plus, when there are `require ..., as:`
+  directives, that env with their bindings added, since sorting decides which requires come
+  first. A path that resolves differently under any of them is replaced with the path it
+  meant at `env_at_use`, prefixed with `Elixir.` when that path would itself be misread.
   """
-  def reconcile_after_aliases(ast, env_at_use, final_env) when env_at_use == final_env, do: ast
-
-  def reconcile_after_aliases({directive, meta, [target | rest]}, env_at_use, final_env)
-      when directive in [:require, :import] do
-    {directive, meta, [reconcile_ast(target, env_at_use, final_env) | rest]}
-  end
-
-  def reconcile_after_aliases(ast, env_at_use, final_env) do
-    reconcile_ast(ast, env_at_use, final_env)
-  end
-
-  defp reconcile_ast({{:., dm, [{:__aliases__, nm, namespace}, :{}]}, cm, children}, env_at_use, final_env) do
-    {{:., dm, [{:__aliases__, nm, reconcile_path(namespace, env_at_use, final_env)}, :{}]}, cm, children}
-  end
-
-  defp reconcile_ast({:__aliases__, meta, modules}, env_at_use, final_env) do
-    {:__aliases__, meta, reconcile_path(modules, env_at_use, final_env)}
-  end
-
-  defp reconcile_ast({form, meta, args}, env_at_use, final_env) when is_list(args) do
-    {reconcile_ast(form, env_at_use, final_env), meta, Enum.map(args, &reconcile_ast(&1, env_at_use, final_env))}
-  end
-
-  defp reconcile_ast({a, b}, env_at_use, final_env) do
-    {reconcile_ast(a, env_at_use, final_env), reconcile_ast(b, env_at_use, final_env)}
-  end
-
-  defp reconcile_ast(list, env_at_use, final_env) when is_list(list) do
-    Enum.map(list, &reconcile_ast(&1, env_at_use, final_env))
-  end
-
-  defp reconcile_ast(other, _env_at_use, _final_env), do: other
-
-  defp reconcile_path([:"Elixir" | _] = modules, _env_at_use, _final_env), do: modules
-
-  defp reconcile_path(modules, env_at_use, final_env) do
-    orig = do_expand_strict(env_at_use, modules)
-    after_move = do_expand_strict(final_env, modules)
-
-    if orig == after_move do
-      modules
+  def reconcile_after_aliases(ast, env_at_use, final_envs) do
+    if Enum.all?(final_envs, &(&1 == env_at_use)) do
+      ast
     else
-      if do_expand_strict(final_env, orig) == orig do
-        orig
-      else
-        [:"Elixir" | orig]
-      end
+      do_reconcile_after_aliases(ast, env_at_use, final_envs)
     end
   end
 
-  # Exact Elixir alias resolution (no `^modules` exemption, so e.g. `require A.A`
-  # written before `alias A.A` detects that `A.A` after `alias A.A` resolves to `A.A.A`).
-  defp do_expand_strict(_env, [:"Elixir" | _] = modules), do: modules
+  defp do_reconcile_after_aliases({directive, meta, [target | rest]}, env_at_use, final_envs)
+       when directive in [:require, :import] do
+    {directive, meta, [reconcile_ast(target, env_at_use, final_envs) | rest]}
+  end
 
-  defp do_expand_strict(env, [first | rest] = modules) do
-    case Map.get(env, first) do
-      resolved when is_list(resolved) ->
-        if Enum.all?(modules, &is_atom/1) and Enum.all?(resolved, &is_atom/1) do
-          resolved ++ rest
-        else
-          modules
-        end
+  defp do_reconcile_after_aliases(ast, env_at_use, final_envs) do
+    reconcile_ast(ast, env_at_use, final_envs)
+  end
 
-      _ ->
-        modules
+  defp reconcile_ast({{:., dm, [{:__aliases__, nm, namespace}, :{}]}, cm, children}, env_at_use, final_envs) do
+    {{:., dm, [{:__aliases__, nm, reconcile_path(namespace, env_at_use, final_envs)}, :{}]}, cm, children}
+  end
+
+  defp reconcile_ast({:__aliases__, meta, modules}, env_at_use, final_envs) do
+    {:__aliases__, meta, reconcile_path(modules, env_at_use, final_envs)}
+  end
+
+  defp reconcile_ast({form, meta, args}, env_at_use, final_envs) when is_list(args) do
+    {reconcile_ast(form, env_at_use, final_envs), meta, Enum.map(args, &reconcile_ast(&1, env_at_use, final_envs))}
+  end
+
+  defp reconcile_ast({a, b}, env_at_use, final_envs) do
+    {reconcile_ast(a, env_at_use, final_envs), reconcile_ast(b, env_at_use, final_envs)}
+  end
+
+  defp reconcile_ast(list, env_at_use, final_envs) when is_list(list) do
+    Enum.map(list, &reconcile_ast(&1, env_at_use, final_envs))
+  end
+
+  defp reconcile_ast(other, _env_at_use, _final_envs), do: other
+
+  defp reconcile_path([:"Elixir" | _] = modules, _env_at_use, _final_envs), do: modules
+
+  defp reconcile_path(modules, env_at_use, final_envs) do
+    orig = do_expand(env_at_use, modules)
+
+    cond do
+      Enum.all?(final_envs, &same_target?(do_expand(&1, modules), orig)) -> modules
+      Enum.all?(final_envs, &same_target?(do_expand(&1, orig), orig)) -> orig
+      true -> [:"Elixir" | orig]
     end
   end
 
-  # Single-step O(1) resolution against `env`.
+  # Single-step O(1) resolution against `env`, matching Elixir: a path's leading segment is replaced by
+  # whatever it is aliased to, even when that is the path itself (after `alias A.A`, `A.A` means `A.A.A`).
   # Every entry in `env` is already canonical (resolved at the time it was defined), so we never
-  # re-expand the resolved target. This matches Elixir's alias semantics, avoids O(N^2) Macro.Env
-  # construction, and avoids Elixir 1.15.x's recursive lookup hang on indirect self-aliases.
+  # re-expand the resolved target. This avoids O(N^2) Macro.Env construction, and avoids
+  # Elixir 1.15.x's recursive lookup hang on indirect self-aliases.
   defp do_expand(_env, [:"Elixir" | _] = modules), do: modules
 
   defp do_expand(env, [first | rest] = modules) do
@@ -261,11 +308,8 @@ defmodule Quokka.AliasEnv do
       nil ->
         modules
 
-      ^modules ->
-        modules
-
       resolved when is_list(resolved) ->
-        if Enum.all?(modules, &is_atom/1) and Enum.all?(resolved, &is_atom/1) do
+        if Enum.all?(modules, &is_atom/1) and expandable?(resolved) do
           resolved ++ rest
         else
           modules
@@ -275,4 +319,9 @@ defmodule Quokka.AliasEnv do
         modules
     end
   end
+
+  # After `alias __MODULE__.Schemas`, `Schemas.User` expands to `__MODULE__.Schemas.User`, which is valid where
+  # the alias was. Targets with any other non-atom segment (`unquote(...)` etc.) are left alone.
+  defp expandable?([{:__MODULE__, _, ctx} | rest]) when is_atom(ctx), do: Enum.all?(rest, &is_atom/1)
+  defp expandable?(resolved), do: Enum.all?(resolved, &is_atom/1)
 end

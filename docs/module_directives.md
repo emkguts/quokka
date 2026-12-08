@@ -90,8 +90,8 @@ Modules directives are sorted into the following order by default:
 ```elixir
 defmodule Foo do
   @behaviour Lawful
-  alias A.A
-  alias __MODULE__.{C, B.D}
+  alias X.A
+  alias __MODULE__.{E, B.F}
   require A
 
   use B
@@ -111,16 +111,16 @@ defmodule Foo do
   end
   @shortdoc "it's pretty short"
   import A
-  alias C.C
-  alias D.D
+  alias Y.C
+  alias Y.D
 
   require C
   require B
 
   use A
 
-  alias C.C
-  alias A.A
+  alias Y.C
+  alias X.A
 
   @moduledoc "README.md"
              |> File.read!()
@@ -142,15 +142,15 @@ defmodule Foo do
   @behaviour Lawful
 
   use B
-  use A.A
+  use X.A
 
-  import A.A
   import C
+  import X.A
 
-  alias __MODULE__.{B.D, C}
-  alias A.A
-  alias C.C
-  alias D.D
+  alias __MODULE__.{B.F, E}
+  alias X.A
+  alias Y.C
+  alias Y.D
 
   require A
   require B
@@ -182,6 +182,29 @@ import Foo.Bar
 
 alias Foo.Bar
 ```
+
+### Aliases that depend on other aliases
+
+Elixir resolves each alias against the aliases written before it, so sorting could change which module a name refers to. Quokka resolves every alias to its full path first and keeps the bindings Elixir would end up with:
+
+```elixir
+# Given
+alias MyApp.Accounts
+alias Accounts.User
+alias Ecto.Changeset
+alias Other.Accounts
+# Styled
+alias Ecto.Changeset
+alias MyApp.Accounts.User
+alias Other.Accounts
+```
+
+- `alias Accounts.User` means `MyApp.Accounts.User`, so it is written out in full.
+- `alias MyApp.Accounts` is removed. `alias Other.Accounts` rebinds `Accounts`, so nothing after the directives can refer to `MyApp.Accounts` by that name.
+- An alias that would be read through an alias sorted above it gets an `Elixir.` prefix. For example, `alias Users.Helper` followed by `alias MyApp.Users` becomes `alias Elixir.Users.Helper`.
+- `require Foo, as: Bar` sets up an alias for `Bar`, and is resolved the same way.
+
+Code written between two aliases that bind the same name is not adjusted. Once the directives move above it, that code sees the binding Quokka keeps.
 
 ## Alias Lifting
 
