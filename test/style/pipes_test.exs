@@ -34,6 +34,27 @@ defmodule Quokka.Style.PipesTest do
       )
     end
 
+    test "wraps keyword list values in brackets" do
+      assert_style(
+        """
+        data
+        |> prepare()
+        |> Map.put(:a, 1)
+        |> Map.put(:opts, enabled: true)
+        """,
+        """
+        data
+        |> prepare()
+        |> Map.merge(%{a: 1, opts: [enabled: true]})
+        """
+      )
+
+      assert_style(
+        "data |> Map.put(:opts, enabled: true, limit: 10) |> Map.put(:a, 1)",
+        "Map.merge(data, %{opts: [enabled: true, limit: 10], a: 1})"
+      )
+    end
+
     test "leaves duplicate and dynamic keys alone" do
       assert_style("data |> Map.put(:a, one()) |> Map.put(:a, two())")
       assert_style("data |> Map.put(key, one()) |> Map.put(:a, two())")
@@ -2564,6 +2585,97 @@ defmodule Quokka.Style.PipesTest do
       assert_style(
         "foo |> Keyword.delete(key1) |> Keyword.drop([key2, key3]) |> Keyword.delete(key4) |> Keyword.drop([key5, key6]) |> bar()",
         "foo |> Keyword.drop([key1, key2, key3, key4, key5, key6]) |> bar()"
+      )
+    end
+
+    test "Map/Keyword delete/drop chains stay intact when inefficient_functions is excluded" do
+      stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
+
+      for mod <- ["Map", "Keyword"] do
+        assert_style("foo |> #{mod}.delete(:a) |> #{mod}.delete(:b)")
+        assert_style("foo |> #{mod}.delete(:a) |> #{mod}.drop([:b, :c])")
+        assert_style("foo |> #{mod}.drop([:a, :b]) |> #{mod}.delete(:c)")
+        assert_style("foo |> #{mod}.drop([:a, :b]) |> #{mod}.drop([:c, :d])")
+      end
+    end
+  end
+
+  describe "Kernel operator folding edge cases" do
+    test "chained leading Kernel operators fold in a single pass and validate arity" do
+      assert_style("1 |> Kernel.+(2) |> Kernel.*(3)", "(1 + 2) * 3")
+      assert_style("1 |> then(&(&1 + 2)) |> Kernel.*(3)", "(1 + 2) * 3")
+      assert_style("a |> Kernel.++()", "Kernel.++(a)")
+    end
+
+    test "Kernel operator folding preserves comments in multiline expressions" do
+      assert_style(
+        """
+        list
+        |> Enum.map(fn x ->
+          # important comment
+          y = x * 2
+          y + 1
+        end)
+        |> Kernel.++(other)
+        """,
+        """
+        Enum.map(list, fn x ->
+          # important comment
+          y = x * 2
+          y + 1
+        end) ++ other
+        """
+      )
+
+      assert_style("""
+      [
+        # comment in lhs
+        1,
+        2
+      ]
+      |> Kernel.++([3])
+      |> bar()
+      |> baz()
+      """)
+    end
+
+    test "does not fold Kernel ops or bare length/1 when Kernel imports are restricted" do
+      assert_style("""
+      defmodule CustomOps do
+        import Kernel, except: [+: 2, length: 1]
+
+        def a + b, do: {a, b}
+        def length(_), do: 42
+
+        def run(xs) do
+          a = 1 |> Kernel.+(2) |> Kernel.*(3)
+          b = xs |> Enum.filter(&is_integer/1) |> length()
+          {a, b}
+        end
+      end
+      """)
+    end
+
+    test "then captures preserve local operators when Kernel imports are restricted" do
+      assert_style(
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: x |> then(&(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """,
+        """
+        defmodule CustomOps do
+          import Kernel, except: [+: 2]
+
+          def a + b, do: {a, b}
+          def run(x), do: then(x, &(&1 + 2))
+          def chained(x), do: x |> foo() |> then(&(&1 + 2))
+        end
+        """
       )
     end
   end

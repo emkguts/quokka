@@ -97,6 +97,17 @@ defmodule Quokka.Style.SingleNodeTest do
       # A non-terminal operator in a longer chain is still left alone.
       assert_style "a |> b() |> Kernel.++(c) |> d()"
     end
+
+    test "does not fold Kernel operators in modules restricting Kernel imports" do
+      assert_style("""
+      defmodule Vec do
+        import Kernel, except: [+: 2]
+
+        def {a, b} + {c, d}, do: {Kernel.+(a, c), Kernel.+(b, d)}
+        def a + b when is_number(a) and is_number(b), do: Kernel.+(a, b)
+      end
+      """)
+    end
   end
 
   describe "{Keyword/Map}.merge/2 of a single key => *.put/3" do
@@ -2043,6 +2054,11 @@ defmodule Quokka.Style.SingleNodeTest do
       assert_style("Enum.reduce(items, {[], []}, fn item, {a, b} -> {[item | a], b} end)")
     end
 
+    test "reducer where item pattern also binds the accumulator variable" do
+      stub(Quokka.Config, :elixir_version, fn -> "1.18.0" end)
+      assert_style("Enum.reduce([{1, 9}], 0, fn {x, acc}, acc -> x * x + acc end)")
+    end
+
     test "respects inefficient_functions config" do
       stub(Quokka.Config, :elixir_version, fn -> "1.18.0" end)
       stub(Quokka.Config, :inefficient_function_rewrites?, fn -> false end)
@@ -2145,6 +2161,49 @@ defmodule Quokka.Style.SingleNodeTest do
       assert_style(
         ~s|String.starts_with?(foo, "a") or flag or String.starts_with?(foo, "b") or String.starts_with?(foo, "c")|,
         ~s|String.starts_with?(foo, "a") or flag or String.starts_with?(foo, ["b", "c"])|
+      )
+    end
+
+    test "preserves || vs or operators between non-merged operands" do
+      assert_style(
+        ~s|opts[:force] \|\| String.ends_with?(path, ".ex") or String.ends_with?(path, ".exs")|,
+        ~s|opts[:force] \|\| String.ends_with?(path, [".ex", ".exs"])|
+      )
+
+      assert_style(
+        ~s|flag or String.starts_with?(s, "a") \|\| String.starts_with?(s, "b")|,
+        ~s|flag or String.starts_with?(s, ["a", "b"])|
+      )
+
+      # Elixir 1.19+ adds clarifying parens around mixed `||`/`or` on the left; match the host formatter.
+      expected_or =
+        ~s|(x \|\| y) or String.starts_with?(s, ["a", "b"])|
+        |> Code.format_string!()
+        |> IO.iodata_to_binary()
+
+      assert_style(
+        ~s|(x \|\| y) or String.starts_with?(s, "a") or String.starts_with?(s, "b")|,
+        expected_or
+      )
+
+      expected_bar =
+        ~s|(a or b) \|\| String.starts_with?(s, ["a", "b"])|
+        |> Code.format_string!()
+        |> IO.iodata_to_binary()
+
+      assert_style(
+        ~s|(a or b) \|\| String.starts_with?(s, "a") \|\| String.starts_with?(s, "b")|,
+        expected_bar
+      )
+
+      assert_style(
+        ~s|x \|\| (String.ends_with?(s, "a") or String.starts_with?(s, "b") or String.starts_with?(s, "c"))|,
+        ~s|x \|\| (String.ends_with?(s, "a") or String.starts_with?(s, ["b", "c"]))|
+      )
+
+      assert_style(
+        ~s|String.starts_with?(s, "a") \|\| (String.starts_with?(s, "b") or String.starts_with?(s, "c"))|,
+        ~s|String.starts_with?(s, ["a", "b", "c"])|
       )
     end
 
