@@ -484,7 +484,7 @@ defmodule Quokka.Style.ModuleDirectives do
           {ast, acc} = acc.dealiases |> AliasEnv.expand(ast) |> lift_module_attrs(acc)
           %{acc | attr_directive => [ast | acc[attr_directive]]}
         else
-          %{acc | attr_directive => [ast | acc[attr_directive]]}
+          %{acc | attr_directive => [{:after_alias, ast, acc.dealiases} | acc[attr_directive]]}
         end
 
       {:@, _, [{attr, _, [value]}]} = ast, acc ->
@@ -505,29 +505,41 @@ defmodule Quokka.Style.ModuleDirectives do
       {directive, _, _} = ast, acc when directive in @directives ->
         {ast, acc} = lift_module_attrs(ast, acc)
 
-        ast =
+        expanded =
           if Quokka.Config.rewrite_multi_alias?() do
-            expand(ast, acc.dealiases)
+            expand(ast)
           else
-            [sort_multi_children(ast)]
+            [ast |> drop_shadowed_children() |> sort_multi_children()]
           end
 
-        # import and use might get hoisted above aliases, so need to dealias depending on the layout order
-        needs_dealiasing = directive in [:import, :use] and Enum.member?(before, directive)
+        # Directives hoisted above aliases must be expanded unconditionally; directives placed
+        # after aliases are tagged with the alias env at their source position and reconciled
+        # once the final alias env is known (e.g. when a later alias shadows or introduces a name).
+        before_alias? = Enum.member?(before, directive)
 
         ast =
           cond do
-            needs_dealiasing -> AliasEnv.expand(acc.dealiases, ast)
+            directive in [:import, :use, :require] and before_alias? ->
+              AliasEnv.expand(acc.dealiases, expanded)
+
             # A later alias can reference an earlier one (`alias Foo.Bar` then `alias Bar.Baz`
             # means `alias Foo.Bar.Baz`). Sorting reorders aliases, which would move the referenced
             # alias after the line that uses it and silently change the meaning of every dependent alias,
             # so we need to resolve each alias to its full path first and let it sort by that. (#179)
-            directive == :alias -> Enum.map(ast, &AliasEnv.dealias_directive(acc.dealiases, &1))
-            true -> ast
+            directive == :alias ->
+              Enum.map(expanded, &AliasEnv.dealias_directive(acc.dealiases, &1))
+
+            true ->
+              Enum.map(expanded, &{:after_alias, &1, acc.dealiases})
           end
 
+        # `require Foo, as: Bar` sets up an alias too, so directives after it resolve `Bar` to `Foo`.
         dealiases =
-          if directive == :alias, do: AliasEnv.define(acc.dealiases, ast), else: acc.dealiases
+          case directive do
+            :alias -> AliasEnv.define_resolved(acc.dealiases, ast)
+            :require -> AliasEnv.define_require_as(acc.dealiases, expanded)
+            _ -> acc.dealiases
+          end
 
         # the reverse accounts for `expand` putting things in reading order, whereas we're accumulating in reverse
         %{acc | directive => Enum.reverse(ast, acc[directive]), dealiases: dealiases}
@@ -538,6 +550,14 @@ defmodule Quokka.Style.ModuleDirectives do
   end
 
   defp organize_collected_directives(parent, moduledoc, acc) do
+    aliases = acc.alias |> drop_shadowed_aliases() |> disambiguate_aliases() |> Style.reset_newlines()
+    {requires, require_as_env} = drop_overridden_require_as(acc.require, acc.dealiases)
+
+    # Directives placed after the alias block are resolved against what the sorted alias block binds.
+    # Requires are sorted too, so one may also land after any `require ..., as:` that keeps its binding.
+    alias_env = AliasEnv.define(aliases)
+    after_alias_envs = Enum.uniq([alias_env, Map.merge(alias_env, require_as_env)])
+
     # Reversing once we're done accumulating since `reduce`ing into list accs means you're reversed!
     acc =
       acc
@@ -546,16 +566,22 @@ defmodule Quokka.Style.ModuleDirectives do
           {:moduledoc, List.wrap(moduledoc)}
 
         {:use, uses} ->
-          {:use, uses |> Enum.reverse() |> Style.reset_newlines()}
+          {:use, uses |> resolve_after_aliases(after_alias_envs) |> Enum.reverse() |> Style.reset_newlines()}
 
-        {:alias, to_sort} ->
-          {:alias, to_sort |> disambiguate_aliases() |> Style.reset_newlines()}
+        {:alias, _} ->
+          {:alias, aliases}
 
-        {directive, to_sort} when directive in [:behaviour, :import, :require] ->
-          {directive, sort(to_sort, false)}
+        {:require, _} ->
+          {:require, requires |> resolve_after_aliases(after_alias_envs) |> sort(false)}
+
+        {directive, to_sort} when directive in [:behaviour, :import] ->
+          {directive, to_sort |> resolve_after_aliases(after_alias_envs) |> sort(false)}
 
         {:dealiases, d} ->
           {:dealiases, d}
+
+        {k, v} when k in [:moduledoc, :shortdoc] ->
+          {k, v |> resolve_after_aliases(after_alias_envs) |> Enum.reverse()}
 
         {key, value} when key in [:attrs, :ctx] ->
           {key, value}
@@ -784,7 +810,8 @@ defmodule Quokka.Style.ModuleDirectives do
         liftable
         |> Enum.map(&AliasEnv.expand(dealiases, {:alias, m, [{:__aliases__, [{:last, m} | m], &1}]}))
         |> Enum.concat(aliases)
-        |> sort(false)
+        |> disambiguate_aliases()
+        |> Style.reset_newlines()
 
       lifted_directives =
         Map.take(acc, after_alias)
@@ -804,7 +831,14 @@ defmodule Quokka.Style.ModuleDirectives do
   end
 
   defp find_liftable_aliases(ast, dealiases) do
-    excluded = dealiases |> Map.keys() |> Enum.into(Quokka.Config.lift_alias_excluded_lastnames())
+    # `require Foo, as: Bar` binds `Bar` just like an alias does
+    require_as_names = for node <- ast, {:ok, as, _} <- [AliasEnv.require_as(%{}, node)], do: as
+
+    excluded =
+      dealiases
+      |> Map.keys()
+      |> Enum.concat(require_as_names)
+      |> Enum.into(Quokka.Config.lift_alias_excluded_lastnames())
 
     firsts = MapSet.new(dealiases, fn {_last, [first | _]} -> first end)
 
@@ -830,6 +864,9 @@ defmodule Quokka.Style.ModuleDirectives do
         {:skip, zipper |> Zipper.down() |> Zipper.rightmost() |> Zipper.down() |> Zipper.down(), lifts}
 
       {{:quote, _, _}, _} = zipper, lifts ->
+        {:skip, zipper, lifts}
+
+      {{:__aliases__, _, [:"Elixir" | _]}, _} = zipper, lifts ->
         {:skip, zipper, lifts}
 
       {{:__aliases__, _, [first, _ | _] = aliases}, _} = zipper, lifts ->
@@ -947,32 +984,23 @@ defmodule Quokka.Style.ModuleDirectives do
   end
 
   # Deletes root level aliases ala (`alias Foo` -> ``)
-  defp expand(ast, env \\ %{})
-
-  defp expand({:alias, _, [{:__aliases__, _, [_]}]}, _env), do: []
+  defp expand({:alias, _, [{:__aliases__, _, [_]}]}), do: []
 
   # import Foo.{Bar, Baz}
   # =>
   # import Foo.Bar
   # import Foo.Baz
-  defp expand({directive, meta, [{{:., _, [{:__aliases__, _, module}, :{}]}, _, right}]}, env) do
+  defp expand({directive, meta, [{{:., _, [{:__aliases__, _, module}, :{}]}, _, right}]}) do
     expanded =
-      Enum.flat_map(right, fn {_, child_meta, segments} ->
-        modules = module ++ segments
-        as = List.last(modules)
-
-        if alias_as_taken?(env, as, modules) do
-          []
-        else
-          [{directive, child_meta, [{:__aliases__, [line: child_meta[:line]], modules}]}]
-        end
+      Enum.map(right, fn {_, child_meta, segments} ->
+        {directive, child_meta, [{:__aliases__, [line: child_meta[:line]], module ++ segments}]}
       end)
 
     preserve_end_of_expression(expanded, meta)
   end
 
   # alias __MODULE__.{Bar, Baz}
-  defp expand({directive, meta, [{{:., _, [{:__MODULE__, _, _} = module, :{}]}, _, right}]}, _env) do
+  defp expand({directive, meta, [{{:., _, [{:__MODULE__, _, _} = module, :{}]}, _, right}]}) do
     expanded =
       Enum.map(right, fn {_, child_meta, segments} ->
         {directive, child_meta, [{:__aliases__, [line: child_meta[:line]], [module | segments]}]}
@@ -981,15 +1009,7 @@ defmodule Quokka.Style.ModuleDirectives do
     preserve_end_of_expression(expanded, meta)
   end
 
-  defp expand(other, _env), do: [other]
-
-  defp alias_as_taken?(env, as, modules) do
-    case env[as] do
-      nil -> false
-      ^modules -> false
-      _ -> true
-    end
-  end
+  defp expand(other), do: [other]
 
   # Preserves the end_of_expression metadata from the original node on the last expanded node
   defp preserve_end_of_expression(expanded, meta) do
@@ -1016,6 +1036,213 @@ defmodule Quokka.Style.ModuleDirectives do
 
   defp sort_multi_children(other), do: other
 
+  defp resolve_after_aliases(items, final_envs) do
+    Enum.map(items, fn
+      {:after_alias, ast, env_at_use} -> AliasEnv.reconcile_after_aliases(ast, env_at_use, final_envs)
+      ast -> ast
+    end)
+  end
+
+  # `require Foo, as: Bar` sets up an alias for `Bar`, and sorting moves it below every alias. When a later
+  # alias (or require) rebinds `Bar`, the `as:` binding was already dead by the end of the block, but kept
+  # below the alias block it would override that later binding. So drop `as:` from those requires.
+  # Returns the requires and the bindings of the `require ..., as:` directives that keep theirs.
+  defp drop_overridden_require_as(requires, final_dealiases) do
+    Enum.map_reduce(requires, %{}, fn
+      {:after_alias, ast, env_at_use} = item, require_as_env ->
+        case AliasEnv.require_as(env_at_use, ast) do
+          {:ok, as, target} ->
+            if AliasEnv.same_target?(Map.get(final_dealiases, as), target),
+              do: {item, Map.put(require_as_env, as, target)},
+              else: {{:after_alias, drop_as_opt(ast), env_at_use}, require_as_env}
+
+          :none ->
+            {item, require_as_env}
+        end
+
+      ast, require_as_env ->
+        {ast, require_as_env}
+    end)
+  end
+
+  defp drop_as_opt({:require, meta, [target, opts]}) do
+    case Enum.reject(opts, &(match?({{:__block__, _, [:as]}, _}, &1) or match?({:as, _}, &1))) do
+      [] -> {:require, meta, [target]}
+      opts -> {:require, meta, [target, opts]}
+    end
+  end
+
+  # Within one `alias Foo.{...}`, a later child that binds the same name wins: `alias C.{B.A, A}` leaves
+  # `A` as `C.A`. Sorting the children would reverse that, so drop the earlier child first.
+  defp drop_shadowed_children({:alias, meta, [{{:., dm, [left, :{}]}, cm, children}]} = ast) do
+    {kept, _names} =
+      children
+      |> Enum.reverse()
+      |> Enum.reduce({[], MapSet.new()}, fn
+        {:__aliases__, _, segs} = child, {kept, names} ->
+          case List.last(segs) do
+            name when is_atom(name) ->
+              if MapSet.member?(names, name),
+                do: {kept, names},
+                else: {[child | kept], MapSet.put(names, name)}
+
+            _ ->
+              {[child | kept], names}
+          end
+
+        child, {kept, names} ->
+          {[child | kept], names}
+      end)
+
+    case kept do
+      ^children ->
+        ast
+
+      # Like `prune_shadowed_alias/2`, collapse a brace that pruning leaves with a single child
+      [{:__aliases__, child_meta, segs}] when elem(left, 0) in [:__aliases__, :__MODULE__] ->
+        collapse_multi_alias(left, segs, meta, child_meta)
+
+      _ ->
+        {:alias, meta, [{{:., dm, [left, :{}]}, cm, kept}]}
+    end
+  end
+
+  defp drop_shadowed_children(ast), do: ast
+
+  # When two aliases bind the same short name (e.g. `alias D.D` followed by `alias A.D`,
+  # or `alias A.B` followed by `alias B.B`), Elixir's last-write-wins semantics mean only
+  # the later alias remains in effect after the directive block (all earlier dependent
+  # directives and aliases have already been expanded in source order). Dropping shadowed
+  # earlier aliases prevents sorting from reversing which binding wins.
+  #
+  # `reversed_aliases` is already in reverse source order (latest alias first).
+  defp drop_shadowed_aliases(reversed_aliases) do
+    {kept, _seen} =
+      Enum.reduce(reversed_aliases, {[], %{}}, fn ast, {kept, seen} ->
+        case prune_shadowed_alias(ast, seen) do
+          {:drop, seen} -> {kept, seen}
+          {:keep, pruned, seen} -> {[pruned | kept], seen}
+        end
+      end)
+
+    kept
+  end
+
+  defp prune_shadowed_alias({:alias, _, [{:__aliases__, _, modules} | opts]} = ast, seen) do
+    bound =
+      case AliasEnv.alias_as_opt(opts) do
+        {:ok, as} ->
+          {:ok, as}
+
+        :dynamic ->
+          :dynamic
+
+        :none ->
+          case List.last(modules) do
+            as when is_atom(as) -> {:ok, as}
+            _ -> :dynamic
+          end
+      end
+
+    case bound do
+      {:ok, name} ->
+        target = canonical_target(modules)
+
+        if shadowed?(seen, name, target),
+          do: {:drop, seen},
+          else: {:keep, ast, Map.put_new(seen, name, target)}
+
+      :dynamic ->
+        {:keep, ast, seen}
+    end
+  end
+
+  defp prune_shadowed_alias({:alias, _, [{:__MODULE__, _, _} | opts]} = ast, seen) do
+    case AliasEnv.alias_as_opt(opts) do
+      {:ok, name} ->
+        if shadowed?(seen, name, [:__MODULE__]),
+          do: {:drop, seen},
+          else: {:keep, ast, Map.put_new(seen, name, [:__MODULE__])}
+
+      _ ->
+        {:keep, ast, seen}
+    end
+  end
+
+  defp prune_shadowed_alias({:alias, meta, [{{:., dm, [left, :{}]}, cm, children}]} = ast, seen) do
+    prefix = multi_prefix(left)
+
+    remaining =
+      Enum.reject(children, fn
+        {:__aliases__, _, segs} ->
+          last = List.last(segs)
+          target = if prefix, do: prefix ++ segs, else: :dynamic
+          is_atom(last) and shadowed?(seen, last, target)
+
+        _ ->
+          false
+      end)
+
+    new_seen =
+      Enum.reduce(remaining, seen, fn
+        {:__aliases__, _, segs}, acc ->
+          case List.last(segs) do
+            last when is_atom(last) ->
+              target = if prefix, do: prefix ++ segs, else: :dynamic
+              Map.put_new(acc, last, target)
+
+            _ ->
+              acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    case remaining do
+      [] ->
+        {:drop, new_seen}
+
+      ^children ->
+        {:keep, ast, new_seen}
+
+      [{:__aliases__, child_meta, segs}] ->
+        single = collapse_multi_alias(left, segs, meta, child_meta)
+        {:keep, single, new_seen}
+
+      _ ->
+        {:keep, {:alias, meta, [{{:., dm, [left, :{}]}, cm, remaining}]}, new_seen}
+    end
+  end
+
+  defp prune_shadowed_alias(ast, seen), do: {:keep, ast, seen}
+
+  defp shadowed?(_seen, _name, :dynamic), do: false
+
+  defp shadowed?(seen, name, target) do
+    case Map.fetch(seen, name) do
+      {:ok, :dynamic} -> false
+      {:ok, existing} -> existing != target
+      :error -> false
+    end
+  end
+
+  defp canonical_target([:"Elixir" | rest]) when rest != [], do: canonical_target(rest)
+  defp canonical_target([{:__MODULE__, _, _} | rest]), do: [:__MODULE__ | rest]
+  defp canonical_target(modules), do: modules
+
+  defp multi_prefix({:__aliases__, _, ns}), do: canonical_target(ns)
+  defp multi_prefix({:__MODULE__, _, _}), do: [:__MODULE__]
+  defp multi_prefix(_), do: nil
+
+  defp collapse_multi_alias({:__aliases__, _, ns}, segs, meta, child_meta) do
+    {:alias, meta, [{:__aliases__, [line: child_meta[:line]], ns ++ segs}]}
+  end
+
+  defp collapse_multi_alias({:__MODULE__, _, _} = mod, segs, meta, child_meta) do
+    {:alias, meta, [{:__aliases__, [line: child_meta[:line]], [mod | segs]}]}
+  end
+
   # By the time we get here each alias has already been expanded to its full path against the aliases that
   # preceded it in source order (e.g. `alias Foo.Bar` then `alias Bar.Baz` becomes `alias Foo.Bar.Baz`).
   # However, sorting can still reorder an alias ahead of another alias it depends on, silently changing its meaning:
@@ -1031,7 +1258,7 @@ defmodule Quokka.Style.ModuleDirectives do
     {disambiguated, _env} =
       Enum.map_reduce(sorted, %{}, fn ast, env ->
         ast = AliasEnv.dealias_directive(env, ast, disambiguate: true)
-        {ast, AliasEnv.define(env, ast)}
+        {ast, AliasEnv.define_resolved(env, ast)}
       end)
 
     if disambiguated == sorted do
@@ -1074,20 +1301,20 @@ defmodule Quokka.Style.ModuleDirectives do
   # the first expanded child module path, not just the parent module.
   defp get_sort_key({:alias, _, [{{:., _, [{:__aliases__, _, mod_list}, :{}]}, _, children}]}, sort_method) do
     # Multi-alias: use alias parent.first_alphabetical_child as sort key
-    parent = Enum.map_join(mod_list, ".", &to_string/1)
+    parent = Enum.map_join(mod_list, ".", &segment_to_string/1)
 
     # Sort children to get the alphabetically first one
     first_child =
       children
       |> Enum.map(fn {:__aliases__, _, parts} ->
-        {Enum.map_join(parts, ".", &to_string/1), parts}
+        {Enum.map_join(parts, ".", &segment_to_string/1), parts}
       end)
       |> Enum.sort_by(fn {str, _} ->
         if sort_method == :ascii, do: str, else: String.downcase(str)
       end)
       |> List.first()
       |> elem(1)
-      |> Enum.map_join(".", &to_string/1)
+      |> Enum.map_join(".", &segment_to_string/1)
 
     full_path = "alias #{parent}.#{first_child}"
     if sort_method == :ascii, do: full_path, else: String.downcase(full_path)
@@ -1100,14 +1327,14 @@ defmodule Quokka.Style.ModuleDirectives do
     first_child =
       children
       |> Enum.map(fn {:__aliases__, _, parts} ->
-        {Enum.map_join(parts, ".", &to_string/1), parts}
+        {Enum.map_join(parts, ".", &segment_to_string/1), parts}
       end)
       |> Enum.sort_by(fn {str, _} ->
         if sort_method == :ascii, do: str, else: String.downcase(str)
       end)
       |> List.first()
       |> elem(1)
-      |> Enum.map_join(".", &to_string/1)
+      |> Enum.map_join(".", &segment_to_string/1)
 
     full_path = "alias __MODULE__.#{first_child}"
     if sort_method == :ascii, do: full_path, else: String.downcase(full_path)
@@ -1118,6 +1345,10 @@ defmodule Quokka.Style.ModuleDirectives do
     str = Macro.to_string(directive)
     if sort_method == :ascii, do: str, else: String.downcase(str)
   end
+
+  # `alias __MODULE__.Foo.{A, B}` has a `__MODULE__` node among its segments
+  defp segment_to_string(segment) when is_atom(segment), do: Atom.to_string(segment)
+  defp segment_to_string(segment), do: Macro.to_string(segment)
 
   defp has_skip_comment?(context) do
     skip_module_directives = Enum.any?(context.comments, &String.contains?(&1.text, "quokka:skip-module-directives"))

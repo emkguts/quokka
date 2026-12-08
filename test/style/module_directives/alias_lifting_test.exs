@@ -753,6 +753,34 @@ defmodule Quokka.Style.ModuleDirectives.AliasLiftingTest do
       end
     end
 
+    test "collisions with names bound by require as:" do
+      # `require X.Y, as: C` binds `C`, so lifting `A.B.C` to `C` would make these calls `X.Y.f()`
+      assert_style """
+      defmodule NuhUh do
+        @moduledoc false
+
+        require X.Y, as: C
+
+        A.B.C.f()
+        A.B.C.f()
+      end
+      """
+
+      stub(Quokka.Config, :strict_module_layout_order, fn -> [:alias, :require] end)
+
+      assert_style """
+      defmodule NuhUh do
+        @moduledoc false
+        # quokka:skip-module-directive-reordering
+
+        require X.Y, as: C
+
+        A.B.C.f()
+        A.B.C.f()
+      end
+      """
+    end
+
     test "collisions with submodules" do
       assert_style """
       defmodule A do

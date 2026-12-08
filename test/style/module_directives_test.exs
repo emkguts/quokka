@@ -483,6 +483,9 @@ defmodule Quokka.Style.ModuleDirectivesTest do
     end
 
     test "groups directives in order" do
+      # `alias C.C` and `alias A.A` are each written twice. The second of each resolves through the
+      # first (`C` is already `C.C`), so Elixir ends the block with `C` as `C.C.C` and `A` as `A.A.A`.
+      # `require C` sits between the two `alias C.C` lines, so it means `C.C`.
       assert_style(
         """
         defmodule Foo do
@@ -540,13 +543,13 @@ defmodule Quokka.Style.ModuleDirectivesTest do
           import A.A
           import C
 
-          alias A.A
-          alias C.C
+          alias A.A.A
+          alias C.C.C
           alias D.D
 
-          require A
           require B
-          require C
+          require Elixir.A
+          require Elixir.C.C
 
           def c(x), do: y
 
@@ -806,12 +809,10 @@ defmodule Quokka.Style.ModuleDirectivesTest do
     end
 
     test "sorts, dedupes & expands aliases while respecting groups and dependencies" do
-      # `alias A.{B}` aliases `B` to `A.B`, so the later `alias B.B` resolves to `A.B.B`.
-      # Expanding it keeps the meaning stable regardless of alias ordering (#179).
-      # Having aliased `A.B`, though, if we later aliased `B.E`, it would resolve to `A.B.E`.
-      # The only way to unambiguously resolve `B.E` at that point is to alias it as `Elixir.B.E`.
-      #
-      # Along similar lines, the original aliasing `A.B`, then `B.B` is actually an alias to `A.B.B`.
+      # `alias A.{A.A, B, C, D}` binds `A` to `A.A.A`, so the later `alias A.B` resolves to
+      # `A.A.A.B`, `alias B.B` resolves to `A.A.A.B.B`, and `alias A.A` resolves to `A.A.A.A`.
+      # Shadowed earlier bindings (`D.D`, `A.A.A`, `A.B`) are dropped, and aliases whose leading
+      # segment is shadowed by an alias sorted ahead of them get disambiguated with `Elixir.` (#179).
       assert_style(
         """
         alias D.D
@@ -829,13 +830,576 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         alias A.A
         """,
         """
-        alias A.A
-        alias A.A.A
-        alias A.B
-        alias A.B.B
-        alias A.C
-        alias D.D
+        alias A.A.A.A
+        alias Elixir.A.A.A.B.B
+        alias Elixir.A.C
+        alias Elixir.A.D
         alias Elixir.B.E
+        """
+      )
+    end
+
+    test "expanding grouped import/require/use does not drop children matching an earlier alias" do
+      for {directive, before_alias?} <- [{:import, true}, {:use, true}, {:require, false}] do
+        expected =
+          if before_alias? do
+            """
+            defmodule M do
+              #{directive} Baz.Bar
+              #{directive} Baz.Qux
+
+              alias Foo.Bar
+            end
+            """
+          else
+            """
+            defmodule M do
+              alias Foo.Bar
+
+              #{directive} Baz.Bar
+              #{directive} Baz.Qux
+            end
+            """
+          end
+
+        assert_style(
+          """
+          defmodule M do
+            alias Foo.Bar
+            #{directive} Baz.{Bar, Qux}
+          end
+          """,
+          expected
+        )
+      end
+    end
+
+    test "hoisting a non-expanded grouped import above an alias does not rewrite its brace children" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar
+          import Baz.{Bar, Qux}
+        end
+        """,
+        """
+        defmodule M do
+          import Baz.{Bar, Qux}
+
+          alias Foo.Bar
+        end
+        """
+      )
+    end
+
+    test "does not double-expand dependent aliases when an earlier namespace is later shadowed" do
+      assert_style(
+        """
+        defmodule Example do
+          alias Alpha.Bravo
+          alias Zulu.Alpha
+          alias Bravo.Charlie
+          alias Charlie.Delta
+
+          def target(), do: Delta
+        end
+        """,
+        """
+        defmodule Example do
+          alias Alpha.Bravo
+          alias Alpha.Bravo.Charlie
+          alias Alpha.Bravo.Charlie.Delta
+          alias Zulu.Alpha
+
+          def target(), do: Delta
+        end
+        """
+      )
+    end
+
+    test "handles indirect self-referential aliases without looping" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      assert_style(
+        """
+        defmodule Example do
+          alias Foo
+          alias Foo, as: Other
+          alias Other.Bar
+
+          def target(), do: Bar
+        end
+        """,
+        """
+        defmodule Example do
+          alias Foo
+          alias Foo, as: Other
+          alias Foo.Bar
+
+          def target(), do: Bar
+        end
+        """
+      )
+    end
+
+    test "drops shadowed earlier aliases so sorting preserves last-write-wins semantics" do
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias A.B
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias D.D
+          alias A.{D}
+        end
+        """,
+        """
+        defmodule M do
+          alias A.D
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias Z.Foo
+          alias Foo.Bar
+          alias A.Foo
+        end
+        """,
+        """
+        defmodule M do
+          alias A.Foo
+          alias Z.Foo.Bar
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar, as: B
+          alias Other.B
+        end
+        """,
+        """
+        defmodule M do
+          alias Other.B
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias A.B
+          alias B.B
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B.B
+        end
+        """
+      )
+    end
+
+    test "prunes shadowed multi-alias children when rewrite_multi_alias is false" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      assert_style(
+        """
+        defmodule M do
+          alias Z.{Bar, Baz}
+          alias A.Bar
+        end
+        """,
+        """
+        defmodule M do
+          alias A.Bar
+          alias Z.Baz
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias A.A
+          alias __MODULE__.{A, B}
+        end
+        """,
+        """
+        defmodule M do
+          alias __MODULE__.{A, B}
+        end
+        """
+      )
+    end
+
+    test "disambiguates aliases when as: or warn: false shadows a leading segment after sorting" do
+      assert_style(
+        """
+        defmodule M do
+          alias D.F.E
+          alias A.B, as: D
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B, as: D
+          alias Elixir.D.F.E
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B, as: Other
+          alias A.B
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B
+          alias Elixir.B, as: Other
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B.E
+          alias A.B, warn: false
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B, warn: false
+          alias Elixir.B.E
+        end
+        """
+      )
+    end
+
+    test "reconciles require when a later alias shadows or introduces its leading segment" do
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar
+          require Bar
+          alias Baz.Bar
+        end
+        """,
+        """
+        defmodule M do
+          alias Baz.Bar
+
+          require Foo.Bar
+        end
+        """
+      )
+
+      # `require Bar, as: MyBar` binds `MyBar`, but the later `alias Other.MyBar` rebinds it. Below the
+      # alias block, `as: MyBar` would override `alias Other.MyBar`, so it's dropped.
+      assert_style(
+        """
+        defmodule M do
+          alias Foo.Bar
+          require Bar, as: MyBar
+          alias Baz.Bar
+          alias Other.MyBar
+        end
+        """,
+        """
+        defmodule M do
+          alias Baz.Bar
+          alias Other.MyBar
+
+          require Foo.Bar
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          require Bar
+          alias Foo.Bar
+        end
+        """,
+        """
+        defmodule M do
+          alias Foo.Bar
+
+          require Elixir.Bar
+        end
+        """
+      )
+
+      # Unshadowed require keeps the short alias name
+      assert_style("""
+      defmodule M do
+        alias Foo.Bar
+
+        require Bar
+      end
+      """)
+    end
+
+    test "expands chained self-referential aliases accurately" do
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+          alias Z.B
+        end
+        """,
+        """
+        defmodule M do
+          alias B.B.C
+          alias Z.B
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+          alias A.B
+        end
+        """,
+        """
+        defmodule M do
+          alias A.B
+          alias Elixir.B.B.C
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule M do
+          alias B.B
+          alias B.C
+        end
+        """,
+        """
+        defmodule M do
+          alias B.B
+          alias Elixir.B.B.C
+        end
+        """
+      )
+    end
+
+    test "expands an alias whose leading segment is already aliased to that same path" do
+      # After `alias A.A`, `A` means `A.A`, so `A.A` means `A.A.A`
+      assert_style(
+        """
+        alias A.A
+        alias A.A
+        """,
+        """
+        alias A.A.A
+        """
+      )
+
+      assert_style(
+        """
+        alias A.A
+        alias A, as: B
+        """,
+        """
+        alias A.A
+        alias Elixir.A.A, as: B
+        """
+      )
+
+      assert_style(
+        """
+        alias A.C, as: A
+        alias A.C
+        """,
+        """
+        alias A.C, as: A
+        alias Elixir.A.C.C
+        """
+      )
+
+      assert_style(
+        """
+        alias A.A
+        alias A.A.{C.A, C.C}
+        alias C.B.B
+        """,
+        """
+        alias A.A.A.C.A
+        alias Elixir.A.A.A.C.C
+        alias Elixir.A.A.A.C.C.B.B
+        """
+      )
+    end
+
+    test "drops a brace child shadowed by a later child before sorting when rewrite_multi_alias is false" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      # `Bar.Baz` and `Baz` both bind `Baz`; the later child wins
+      assert_style(
+        """
+        alias Foo.{Bar.Baz, Baz, Qux}
+        """,
+        """
+        alias Foo.{Baz, Qux}
+        """
+      )
+
+      assert_style(
+        """
+        alias B.C
+        alias C.{B.A, A}
+        """,
+        """
+        alias B.C
+        alias B.C.A
+        """
+      )
+    end
+
+    test "tracks the alias set up by require as:" do
+      # `require B, as: C` makes `C` mean `B`, so the later `alias C.B` means `alias B.B`
+      assert_style(
+        """
+        require B, as: C
+        alias C.B
+        """,
+        """
+        alias B.B
+
+        require Elixir.B, as: C
+        """
+      )
+
+      assert_style(
+        """
+        require Foo.Bar, as: Q
+        alias Q.Baz
+        """,
+        """
+        alias Foo.Bar.Baz
+
+        require Foo.Bar, as: Q
+        """
+      )
+
+      # A later alias rebinds the name, so `as:` is dropped rather than left to override it
+      assert_style(
+        """
+        require Foo.Bar, as: Bar
+        alias Baz.Bar
+        """,
+        """
+        alias Baz.Bar
+
+        require Foo.Bar
+        """
+      )
+
+      assert_style(
+        """
+        require C, as: B
+        alias A.C
+        alias B.B.A, as: B
+        """,
+        """
+        alias A.C
+        alias Elixir.C.B.A, as: B
+
+        require Elixir.C
+        """
+      )
+
+      # Requires are sorted, so a path through a `require ..., as:` name is expanded
+      assert_style(
+        """
+        require X, as: Y
+        require Y.Z
+        """,
+        """
+        require X, as: Y
+        require X.Z
+        """
+      )
+    end
+
+    test "resolves aliases and requires through __MODULE__-relative aliases" do
+      assert_style(
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Schemas
+          alias Schemas.User
+          alias Other.Schemas
+        end
+        """,
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Schemas.User
+          alias Other.Schemas
+        end
+        """
+      )
+
+      assert_style(
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.{Repo, Schemas}
+          require Schemas.User
+          alias Other.Schemas
+        end
+        """,
+        """
+        defmodule MyApp.Accounts do
+          alias __MODULE__.Repo
+          alias Other.Schemas
+
+          require __MODULE__.Schemas.User
+        end
+        """
+      )
+    end
+
+    test "sorts brace children under a __MODULE__-relative namespace when not expanded" do
+      stub(Quokka.Config, :rewrite_multi_alias?, fn -> false end)
+
+      assert_style(
+        """
+        defmodule M do
+          alias __MODULE__.Schemas.{User, Post}
+        end
+        """,
+        """
+        defmodule M do
+          alias __MODULE__.Schemas.{Post, User}
+        end
         """
       )
     end
@@ -916,12 +1480,11 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         """,
         """
         alias A.A
-        alias A.B
-        alias A.B.B
         alias D.D
+        alias Elixir.A.B.B
 
-        require A.A
-        require A.C
+        require Elixir.A.A
+        require Elixir.A.C
 
         @type foo :: :ok
         """
@@ -975,14 +1538,16 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         """
       )
 
+      # `B.A` and `A` both bind `A`, and the later child wins. Sorting would put `B.A` last,
+      # so the shadowed `B.A` is dropped before sorting.
       assert_style(
         """
-        alias A.A
+        alias Z.Z
         alias __MODULE__.{C, B.D, B.A, A}
         """,
         """
-        alias __MODULE__.{A, B.A, B.D, C}
-        alias A.A
+        alias __MODULE__.{A, B.D, C}
+        alias Z.Z
         """
       )
     end
@@ -1118,8 +1683,6 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         import D
       end
       """,
-      # `A.B.C` is aliased as `D`, so `alias D.F.C` would mean `alias A.B.C.F.C`.
-      # Expanding it to `Elixir.D.F.C` is the only way to unambiguously resolve it at that point (#179).
       """
       defmodule MyModule do
         @moduledoc "Implements \#{A.B.C.foo()}!"
@@ -1131,9 +1694,6 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         import D.F.C
 
         alias A.B, as: D
-        alias A.B.C
-        alias Elixir.D.F.C
-        alias G.H.C
         alias Z.X.C
       end
       """
@@ -1582,7 +2142,7 @@ defmodule Quokka.Style.ModuleDirectivesTest do
       assert_style(
         """
         defmodule Foo do
-          alias MyApp.B.{A, C}
+          alias MyApp.B.{A, D}
           alias MyApp.A.B.C
         end
         """,
@@ -1590,7 +2150,7 @@ defmodule Quokka.Style.ModuleDirectivesTest do
         defmodule Foo do
           alias MyApp.A.B.C
           alias MyApp.B.A
-          alias MyApp.B.C
+          alias MyApp.B.D
         end
         """
       )
