@@ -21,7 +21,7 @@ defmodule Quokka.StyleError do
 
     """
     Error running style #{style} on #{file}
-       Please consider opening an issue at: #{IO.ANSI.light_green()}https://github.com/smartrent/quokka/issues/new#{IO.ANSI.reset()}
+       Please consider opening an issue at: #{IO.ANSI.light_green()}https://github.com/emkguts/quokka/issues/new#{IO.ANSI.reset()}
     #{IO.ANSI.default_color()}#{Exception.format(:error, exception)}
     """
   end

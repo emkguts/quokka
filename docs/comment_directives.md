@@ -29,7 +29,7 @@ Replace `# Please keep this list sorted!` notes with `# quokka:sort` so Quokka m
 [:c, :a, :b]
 
 # quokka:sort
-~w(a list of words)
+~w(charlie alfa bravo)
 
 # quokka:sort
 @country_codes ~w(
@@ -63,15 +63,15 @@ Would yield:
 [:a, :b, :c]
 
 # quokka:sort
-~w(a list of words)
+["alfa", "bravo", "charlie"]
 
 # quokka:sort
-@country_codes ~w(
-  en_US
-  fr_CA
-  ja_JP
-  po_PO
-)
+@country_codes [
+  "en_US",
+  "fr_CA",
+  "ja_JP",
+  "po_PO"
+]
 
 # quokka:sort
 a_var =
@@ -89,6 +89,8 @@ a_var =
   c: String.t()
 }
 ```
+
+The `~w` sigils above also become literal lists because of the [word sigils to lists](styles.md#w-word-list-sigils-to-lists) rewrite. With `exclude: [:sigils]`, they're sorted but stay sigils (e.g. `~w(alfa bravo charlie)`).
 
 ### Comments while sorting
 

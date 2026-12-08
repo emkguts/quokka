@@ -1,6 +1,6 @@
 [![Hex.pm](https://img.shields.io/hexpm/v/quokka)](https://hex.pm/packages/quokka)
 [![Hexdocs.pm](https://img.shields.io/badge/docs-hexdocs.pm-purple)](https://hexdocs.pm/quokka)
-[![Github.com](https://github.com/smartrent/quokka/actions/workflows/ci.yml/badge.svg)](https://github.com/smartrent/quokka/actions)
+[![Github.com](https://github.com/emkguts/quokka/actions/workflows/ci.yml/badge.svg)](https://github.com/emkguts/quokka/actions)
 
 # Quokka
 
@@ -24,7 +24,7 @@ Add `:quokka` as a dependency to your project's `mix.exs`:
 ```elixir
 def deps do
   [
-    {:quokka, "~> 2.13", only: [:dev, :test], runtime: false},
+    {:quokka, "~> 2.14", only: [:dev, :test], runtime: false},
   ]
 end
 ```

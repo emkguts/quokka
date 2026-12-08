@@ -3,37 +3,55 @@
 Quokka follows [Semantic Versioning](https://semver.org) and
 [Common Changelog: Guiding Principles](https://common-changelog.org/#12-guiding-principles)
 
-## [Unreleased]
+## v2.14.0 - 2026-12
 
-### Breaking Changes
+### Breaking Change
 
-- `exclude: [:inefficient_functions]` now also disables folding `Enum.map/2` or `Stream.map/2` into piped `Map.new`, `Keyword.new`, `MapSet.new`, and `Enum.into` calls, matching the new nested constructor rewrite. These piped rewrites previously ran even with this exclusion.
+Quokka no longer reads the `:elixir` requirement from your project's `mix.exs` to decide which version-dependent rewrites to apply. (Doing so required loading the Mix project, which slowed down formatting in language servers.) Instead, it now targets the Elixir version running the formatter (`System.version()`) unless you explicitly set `:elixir_version` in your `.formatter.exs`. Fixes [#170](https://github.com/emkguts/quokka/issues/170). ([#178](https://github.com/emkguts/quokka/pull/178))
+
+If your project supports older Elixir versions than the one you format with (common for libraries), or your team formats on a mix of Elixir versions, pin `:elixir_version` to the oldest version you support. Otherwise you may get rewrites that need a newer Elixir (like `Enum.sum_by/2` on 1.18+ or `to_timeout/1` on 1.17+), and `mix format --check-formatted` can disagree between machines. It accepts a plain version or the same requirement string as your `mix.exs`:
+
+```elixir
+# .formatter.exs
+[
+  plugins: [Quokka],
+  quokka: [elixir_version: "~> 1.15"]
+]
+```
 
 ### Improvements
 
-- Rewrite `Enum.filter/2` piped into `length/1` or `Kernel.length/1` to `Enum.count/2`.
-- Fold a `Kernel` operator that starts a pipe back into an inline expression (e.g. `foo |> Kernel.||(bar) |> Enum.map(...)` becomes `(foo || bar) |> Enum.map(...)`). This applies to all `Kernel` infix/unary operators (`++`, `||`, `<>`, `/`, `-`, etc.), but only when the operator is the very first function in the pipe.
-- Fold a non-piped `Kernel` operator call back into an inline expression (e.g. `Kernel./(total, size)` becomes `total / size`, `Kernel.-(x)` becomes `-x`). This applies to all `Kernel` infix/unary operators, while operators in pipe position are left to the pipe-folding rewrite above.
-- Added rewrite for `Enum.reduce/3` when it can be replaced by a function from `Enum` module or `Map.new`
-- Support disabling Credo check via `:disabled` section of the configuration
-- Rewrite `Enum.map/2` or `Stream.map/2` followed by `Enum.sum/1` or `Enum.product/1` to `Enum.sum_by/2` or `Enum.product_by/2` on Elixir 1.18+; fuse a preceding `Map.values/1` into the aggregate function.
-- Rewrite `~w` sigils to literal lists (e.g. `~w(foo bar)a` becomes `[:foo, :bar]`). Sigils with interpolation or escape sequences are left alone. Disable it with `exclude: [:sigils]`.
-- Rewrite `Enum.zip/2` followed by `Enum.map/2` with a 2-tuple-destructuring mapper to `Enum.zip_with/3` (e.g. `a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)` becomes `Enum.zip_with(a, b, &f/2)`). Disable it with `exclude: [:inefficient_functions]`.
-- Rewrite `Enum.group_by/2` followed by `Map.new/2` that only counts each group (`fn {k, v} -> {k, length(v)} end` or `Enum.count(v)`) to `Enum.frequencies_by/2`, in both pipe and nested-call forms. `Enum.group_by/3` is left alone. Disable it with `exclude: [:inefficient_functions]`.
-- Rewrite `Map.new(Enum.map(enum, mapper))` to `Map.new(enum, mapper)` (also for `Keyword.new`, `MapSet.new` and `Stream.map`), matching the existing rewrite of the piped form.
+- Support Elixir 1.20. ([#168](https://github.com/emkguts/quokka/pull/168))
+- Rewrite `Enum.filter/2` piped into `length/1` or `Kernel.length/1` to `Enum.count/2`. ([#210](https://github.com/emkguts/quokka/pull/210))
+- Fold a `Kernel` operator that starts a pipe back into an inline expression (e.g. `foo |> Kernel.||(bar) |> Enum.map(...)` becomes `(foo || bar) |> Enum.map(...)`). This applies to all `Kernel` infix/unary operators (`++`, `||`, `<>`, `/`, `-`, etc.), but only when the operator is the first function in the pipe, or when it ends a two-step pipe (e.g. `list |> Enum.sum() |> Kernel./(100)` becomes `Enum.sum(list) / 100`). `Kernel` operators in the middle of a longer pipe are left alone. ([#167](https://github.com/emkguts/quokka/pull/167), [#194](https://github.com/emkguts/quokka/pull/194), [#219](https://github.com/emkguts/quokka/pull/219))
+- Fold a non-piped `Kernel` operator call back into an inline expression (e.g. `Kernel./(total, size)` becomes `total / size`, `Kernel.-(x)` becomes `-x`). This applies to all `Kernel` infix/unary operators, while operators in pipe position are left to the pipe-folding rewrite above. ([#167](https://github.com/emkguts/quokka/pull/167), [#219](https://github.com/emkguts/quokka/pull/219))
+- Added rewrite for `Enum.reduce/3` when it can be replaced by a function from `Enum` module or `Map.new` ([#183](https://github.com/emkguts/quokka/pull/183), [#219](https://github.com/emkguts/quokka/pull/219))
+- Support disabling Credo check via `:disabled` section of the configuration ([#189](https://github.com/emkguts/quokka/pull/189))
+- Rewrite `Enum.map/2` or `Stream.map/2` followed by `Enum.sum/1` or `Enum.product/1` to `Enum.sum_by/2` or `Enum.product_by/2` on Elixir 1.18+; fuse a preceding `Map.values/1` into the aggregate function. ([#191](https://github.com/emkguts/quokka/pull/191), [#192](https://github.com/emkguts/quokka/pull/192), [#193](https://github.com/emkguts/quokka/pull/193))
+- Rewrite `~w` sigils to literal lists (e.g. `~w(foo bar)a` becomes `[:foo, :bar]`). Sigils with interpolation or escape sequences are left alone. Disable it with `exclude: [:sigils]`. ([#204](https://github.com/emkguts/quokka/pull/204))
+- Rewrite `Enum.zip/2` followed by `Enum.map/2` with a 2-tuple-destructuring mapper to `Enum.zip_with/3` (e.g. `a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)` becomes `Enum.zip_with(a, b, &f/2)`). Disable it with `exclude: [:inefficient_functions]`. ([#211](https://github.com/emkguts/quokka/pull/211))
+- Rewrite `Enum.group_by/2` followed by `Map.new/2` that only counts each group (`fn {k, v} -> {k, length(v)} end` or `Enum.count(v)`) to `Enum.frequencies_by/2`, in both pipe and nested-call forms. `Enum.group_by/3` is left alone. Disable it with `exclude: [:inefficient_functions]`. ([#212](https://github.com/emkguts/quokka/pull/212))
+- Rewrite `Map.new(Enum.map(enum, mapper))` to `Map.new(enum, mapper)` (also for `Keyword.new`, `MapSet.new` and `Stream.map`), matching the existing rewrite of the piped form. ([#213](https://github.com/emkguts/quokka/pull/213))
+- Combine `or`/`||` chains of `String.starts_with?/2`, `String.ends_with?/2`, or `String.contains?/2` on the same subject into a single call with a list of patterns (e.g. `String.starts_with?(foo, "bar") or String.starts_with?(foo, "baz")` becomes `String.starts_with?(foo, ["bar", "baz"])`). Only literal patterns are combined. Disable it with `exclude: [:inefficient_functions]`. ([#169](https://github.com/emkguts/quokka/pull/169), [#218](https://github.com/emkguts/quokka/pull/218))
+- Rewrite consecutive piped `Map.put/3` calls with distinct atom keys to a single `Map.merge/2` (e.g. `map |> Map.put(:a, 1) |> Map.put(:b, 2)` becomes `Map.merge(map, %{a: 1, b: 2})`). Puts with dynamic keys aren't combined, and a key is never merged past a later put of the same key. Disable it with `exclude: [:inefficient_functions]`. ([#215](https://github.com/emkguts/quokka/pull/215), [#221](https://github.com/emkguts/quokka/pull/221))
 
 ### Fixes
 
-- Fix attribute lifting inside `quote` producing code that doesn't compile.
-- Only lift attribute values that mean the same thing outside the module or `quote` (literals, lists, and module names). Other attributes keep the original directive order.
-- Keep comments with their statements when `:configs` sorts `config/*.exs` files. Comments no longer land inside another statement's keyword list or get separated from the statement they describe, and standalone comment blocks stay intact, moving with the statement above them. Fixes [#198](https://github.com/emkguts/quokka/issues/198).
-- Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200).
-- Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187).
-- Fix captures of special forms being rewritten to invalid name + arity captures. (`&<<&1>>` and `&{&1}` were styled as `&<<>>/1` and `&{}/1`, which are both invalid.)
-
-### Fixes
-
-- Only rewrite `Repo.one(query)` to `Repo.exists?(query)` (in `assert`, `refute`, `if`, and `unless`, piped or not) when the query is visibly built from a schema, like `User`, `from(u in User, where: ...)`, or `User |> where(...)`, with no `select` or `select_merge`. Queries held in variables, returned from other functions, or with an explicit `select` may return `false` or `nil` for a row that exists, where `Repo.exists?` would return `true`.
+- Fix attribute lifting inside `quote` producing code that doesn't compile. [#205](https://github.com/emkguts/quokka/pull/205)
+- Only lift attribute values that mean the same thing outside the module or `quote` (literals, lists, and module names). Other attributes keep the original directive order. [#205](https://github.com/emkguts/quokka/pull/205)
+- `exclude: [:inefficient_functions]` now correctly disables folding `Enum.map/2` or `Stream.map/2` into piped `Map.new`, `Keyword.new`, `MapSet.new`, and `Enum.into` calls, matching the new nested constructor rewrite. These piped rewrites previously ran even with this exclusion. ([#213](https://github.com/emkguts/quokka/pull/213))
+- Keep comments with their statements when `:configs` sorts `config/*.exs` files. Comments no longer land inside another statement's keyword list or get separated from the statement they describe, and standalone comment blocks stay intact, moving with the statement above them. Fixes [#198](https://github.com/emkguts/quokka/issues/198). ([#207](https://github.com/emkguts/quokka/pull/207))
+- Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200). ([#201](https://github.com/emkguts/quokka/pull/201))
+- Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187). ([#188](https://github.com/emkguts/quokka/pull/188))
+- Fix captures of special forms being rewritten to invalid name + arity captures. (`&<<&1>>` and `&{&1}` were styled as `&<<>>/1` and `&{}/1`, which are both invalid.) ([#203](https://github.com/emkguts/quokka/pull/203))
+- Only rewrite `Repo.one(query)` to `Repo.exists?(query)` (in `assert`, `refute`, `if`, and `unless`, piped or not) when the query is visibly built from a schema, like `User`, `from(u in User, where: ...)`, or `User |> where(...)`, with no `select` or `select_merge`. Queries held in variables, returned from other functions, or with an explicit `select` may return `false` or `nil` for a row that exists, where `Repo.exists?` would return `true`. ([#186](https://github.com/emkguts/quokka/pull/186))
+- Fix alias sorting changing which module an alias refers to. An alias that builds on an earlier one (e.g. `alias Foo.Bar` followed by `alias Bar.Baz`, which really means `Foo.Bar.Baz`) is now expanded to its full name before sorting, and an `Elixir.` prefix is added only when it's needed to keep the original meaning. Fixes [#179](https://github.com/emkguts/quokka/issues/179). ([#180](https://github.com/emkguts/quokka/pull/180), [#185](https://github.com/emkguts/quokka/pull/185))
+- Fix alias lifting rewriting module references inside `quote` blocks, which could break code generated by macros. ([#182](https://github.com/emkguts/quokka/pull/182))
+- Fix captures with an anonymous argument as the receiver being rewritten to an invalid capture (`& &1.run(&2)` was styled as `& &1.run/2`). Fixes [#176](https://github.com/emkguts/quokka/issues/176). ([#177](https://github.com/emkguts/quokka/pull/177))
+- Fix autosort moving a key's leading comment to the top of the map when the key is sorted to a later position. The comment now stays with its key. ([#163](https://github.com/emkguts/quokka/pull/163))
+- Honor disabling `Credo.Check.Refactor.NegatedConditionsWithElse` in `.credo.exs`. Quokka previously rewrote negated conditions with `else` even when the check was disabled. ([#190](https://github.com/emkguts/quokka/pull/190))
+- Fix `mix format` crashing with a `FunctionClauseError` when there are several `.credo.exs` files in the directory tree that use `checks: %{extra: [...]}` (for instance, a git worktree nested inside the repo). Fixes [#199](https://github.com/emkguts/quokka/issues/199). ([#202](https://github.com/emkguts/quokka/pull/202))
+>>>>>>> 64dcfb2 (Docs cleanup per @neilberkman)
 
 ## [2.13.1] - 2026-05-19
 

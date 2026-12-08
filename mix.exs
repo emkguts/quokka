@@ -13,8 +13,8 @@ defmodule Quokka.MixProject do
   use Mix.Project
 
   # Don't forget to bump the README when doing non-patch version changes
-  @version "2.13.1"
-  @url "https://github.com/smartrent/quokka"
+  @version "2.14.0"
+  @url "https://github.com/emkguts/quokka"
 
   def project() do
     [
