@@ -107,6 +107,80 @@ defmodule Quokka.Style.AutosortTest do
         """
       )
     end
+
+    test "comments above a sorted map stay above it" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style(
+        """
+        # file header
+        x = 1
+        # about the map
+        %{
+          # two
+          b: 2,
+          # one
+          a: 1
+        }
+        """,
+        """
+        # file header
+        x = 1
+        # about the map
+        %{
+          # one
+          a: 1,
+          # two
+          b: 2
+        }
+        """
+      )
+    end
+
+    test "comments above an already sorted map stay above it" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style("""
+      # file header
+      x = 1
+      # about the map
+      %{
+        # one
+        a: 1,
+        # two
+        b: 2
+      }
+      """)
+    end
+
+    test "each moved key keeps its own leading comment" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style(
+        """
+        %{
+          # group one
+          "alpha" => 1,
+          "beta" => 2,
+          "gamma" => 3,
+          # group two
+          "delta" => 4,
+          "epsilon" => 5
+        }
+        """,
+        """
+        %{
+          # group one
+          "alpha" => 1,
+          "beta" => 2,
+          # group two
+          "delta" => 4,
+          "epsilon" => 5,
+          "gamma" => 3
+        }
+        """
+      )
+    end
   end
 
   describe "config autosort" do

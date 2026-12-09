@@ -122,10 +122,7 @@ defmodule Quokka.Style.Autosort do
     else
       pairs = Enum.map(groups, &elem(&1, 0))
 
-      comments =
-        Enum.flat_map(groups, fn {_, pair_comments} ->
-          Enum.sort_by(pair_comments, & &1.line)
-        end) ++ comments
+      comments = groups |> Enum.flat_map(&elem(&1, 1)) |> Kernel.++(comments) |> Enum.sort_by(& &1.line)
 
       {pairs, comments}
     end
@@ -161,7 +158,8 @@ defmodule Quokka.Style.Autosort do
         {[placed_pair | pairs], placed_comments ++ comments, next_line}
       end)
 
-    {Enum.reverse(pairs), comments}
+    # The formatter consumes comments in list order, so they must be sorted by line.
+    {Enum.reverse(pairs), Enum.sort_by(comments, & &1.line)}
   end
 
   defp place_pair_with_comments(pair, pair_comments, line) do
