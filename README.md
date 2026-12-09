@@ -100,6 +100,8 @@ in `.formatter.exs` to fine tune your setup:
       | :nums_with_underscores
       # Don't autosort anything in an Ecto query
       | :autosort_ecto
+      # Don't autosort maps, defstructs, or schemas that contain comments
+      | :autosort_comments
       | :inefficient_functions
       # Don't rewrite subquery(from u in users) --> from from u in users... |> subquery()
       | piped_functions: [:subquery, :"Repo.update", ...]
@@ -128,10 +130,11 @@ in `.formatter.exs` to fine tune your setup:
 | `exclude: [:autosort]` | Disables config-driven autosort (`# quokka:sort` still runs) | | |
 | `:files` | Quokka gets files from `.formatter.exs[:inputs]`. However, in some cases you may need to selectively exclude/include files you wish to still run in `mix format`, but have different behavior with Quokka. | `%{included: [], excluded: []}` (all files included, none excluded) | `%{included: [], excluded: []}` |
 | `:only` | Only include the given modules. `# quokka:sort` always runs. The special `:line_length` option excludes all other changes except line length fixups. | `[:autosort, :blocks, :configs, :defs, :deprecations, :line_length, :module_directives, :pipes, :single_node, :tests]` | `[]` (all modules included) |
-| `:exclude` | Rewrites to exclude. This filters from the `:only` list, and includes additional exclusion options (`:nums_with_underscores, :autosort_ecto, :inefficient_functions, :piped_functions, :pipe_into_case, :sigils`). `# quokka:sort` cannot be disabled. | `[:autosort, :blocks, :configs, :defs, :deprecations, :line_length, :module_directives, :pipes, :single_node, :tests, :nums_with_underscores, :autosort_ecto, :inefficient_functions, :piped_functions, :pipe_into_case, :sigils]` | `[]` (all rewrites included) |
+| `:exclude` | Rewrites to exclude. This filters from the `:only` list, and includes additional exclusion options (`:nums_with_underscores, :autosort_ecto, :autosort_comments, :inefficient_functions, :piped_functions, :pipe_into_case, :sigils`). `# quokka:sort` cannot be disabled. | `[:autosort, :blocks, :configs, :defs, :deprecations, :line_length, :module_directives, :pipes, :single_node, :tests, :nums_with_underscores, :autosort_ecto, :autosort_comments, :inefficient_functions, :piped_functions, :pipe_into_case, :sigils]` | `[]` (all rewrites included) |
 | `exclude: [:inefficient_functions]` | Excludes rewriting inefficient functions to more efficient form |  |  |
 | `exclude: [piped_functions: []]` | Allows you to specify certain functions that won't be rewritten into a pipe. Particularly good for things like Ecto's `subquery` macro. | `[:subquery, :"Repo.update", ...]` | `[]` |
 | `exclude: [:autosort_ecto]` | Skips autosorting within ecto queries. Particularly useful if you use union. | | |
+| `exclude: [:autosort_comments]` | Skips autosorting maps, defstructs, and schemas that contain any comment (the behavior before 2.13.0). Useful when comments group entries into sections. | | |
 | `exclude: [:nums_with_underscores]` | Doesn't re-underscore numbers that already have it. Particularly useful if you have numbers like 100_00 in your codebase. | | |
 | `exclude: [:pipe_into_case]` | Disables rewriting `case foo \|> bar() do` into `foo \|> bar() \|> case do`. | | |
 | `exclude: [:sigils]` | Disables rewriting `~w` word-list sigils into literal lists (e.g., `~w(foo bar)a` into `[:foo, :bar]`). | | |
