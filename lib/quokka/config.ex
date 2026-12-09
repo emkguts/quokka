@@ -149,6 +149,7 @@ defmodule Quokka.Config do
   ]
 
   @config_boolean_getters [
+    :autosort_exclude_comments,
     :autosort_exclude_ecto,
     :block_pipe_flag,
     :cond_statements,
@@ -259,6 +260,7 @@ defmodule Quokka.Config do
     # quokka:sort
     %{
       autosort: autosort,
+      autosort_exclude_comments: :autosort_comments in exclude,
       autosort_exclude_ecto: :autosort_ecto in exclude,
       autosort_schema_order: autosort_schema_order,
       directories_excluded: Map.get(quokka[:files] || %{}, :excluded, []),

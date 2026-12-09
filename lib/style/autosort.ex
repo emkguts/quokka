@@ -37,6 +37,9 @@ defmodule Quokka.Style.Autosort do
         should_skip || !is_sortable ->
           {:cont, zipper, ctx}
 
+        Quokka.Config.autosort_exclude_comments?() and has_comments_inside?(node, ctx.comments) ->
+          {:cont, zipper, ctx}
+
         true ->
           {sorted, comments} = sort(node, ctx.comments)
           {:cont, Zipper.replace(zipper, sorted), %{ctx | comments: comments}}
@@ -58,6 +61,13 @@ defmodule Quokka.Style.Autosort do
       _ ->
         false
     end
+  end
+
+  defp has_comments_inside?(node, comments) do
+    start_line = Style.meta(node)[:line] || 0
+    end_line = Style.max_line(node)
+
+    end_line > start_line && Enum.any?(comments, &(&1.line > start_line && &1.line < end_line))
   end
 
   defp collect_skip_sort_lines(comments) do
@@ -122,10 +132,7 @@ defmodule Quokka.Style.Autosort do
     else
       pairs = Enum.map(groups, &elem(&1, 0))
 
-      comments =
-        Enum.flat_map(groups, fn {_, pair_comments} ->
-          Enum.sort_by(pair_comments, & &1.line)
-        end) ++ comments
+      comments = groups |> Enum.flat_map(&elem(&1, 1)) |> Kernel.++(comments) |> Enum.sort_by(& &1.line)
 
       {pairs, comments}
     end
@@ -161,7 +168,8 @@ defmodule Quokka.Style.Autosort do
         {[placed_pair | pairs], placed_comments ++ comments, next_line}
       end)
 
-    {Enum.reverse(pairs), comments}
+    # The formatter consumes comments in list order, so they must be sorted by line.
+    {Enum.reverse(pairs), Enum.sort_by(comments, & &1.line)}
   end
 
   defp place_pair_with_comments(pair, pair_comments, line) do

@@ -107,6 +107,80 @@ defmodule Quokka.Style.AutosortTest do
         """
       )
     end
+
+    test "comments above a sorted map stay above it" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style(
+        """
+        # file header
+        x = 1
+        # about the map
+        %{
+          # two
+          b: 2,
+          # one
+          a: 1
+        }
+        """,
+        """
+        # file header
+        x = 1
+        # about the map
+        %{
+          # one
+          a: 1,
+          # two
+          b: 2
+        }
+        """
+      )
+    end
+
+    test "comments above an already sorted map stay above it" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style("""
+      # file header
+      x = 1
+      # about the map
+      %{
+        # one
+        a: 1,
+        # two
+        b: 2
+      }
+      """)
+    end
+
+    test "each moved key keeps its own leading comment" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+
+      assert_style(
+        """
+        %{
+          # group one
+          "alpha" => 1,
+          "beta" => 2,
+          "gamma" => 3,
+          # group two
+          "delta" => 4,
+          "epsilon" => 5
+        }
+        """,
+        """
+        %{
+          # group one
+          "alpha" => 1,
+          "beta" => 2,
+          # group two
+          "delta" => 4,
+          "epsilon" => 5,
+          "gamma" => 3
+        }
+        """
+      )
+    end
   end
 
   describe "config autosort" do
@@ -684,6 +758,54 @@ defmodule Quokka.Style.AutosortTest do
       # quokka:skip-sort
       %{c: 3, b: 2, a: 1}
       """)
+    end
+
+    test "skips autosort for values with comments when autosort_comments is excluded" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map, :defstruct] end)
+      Mimic.stub(Quokka.Config, :autosort_exclude_comments?, fn -> true end)
+
+      assert_style("""
+      %{
+        # group one
+        "alpha" => 1,
+        "beta" => 2,
+        "gamma" => 3,
+        # group two
+        "delta" => 4,
+        "epsilon" => 5
+      }
+      """)
+
+      assert_style("""
+      defstruct c: 3,
+                # comment on b
+                b: 2,
+                a: 1
+      """)
+
+      assert_style("%{c: 3, b: 2, a: 1}", "%{a: 1, b: 2, c: 3}")
+    end
+
+    test "sorts a comment-free map nested in a commented one when autosort_comments is excluded" do
+      Mimic.stub(Quokka.Config, :autosort, fn -> [:map] end)
+      Mimic.stub(Quokka.Config, :autosort_exclude_comments?, fn -> true end)
+
+      assert_style(
+        """
+        %{
+          # comment on b
+          b: %{z: 1, y: 2},
+          a: 1
+        }
+        """,
+        """
+        %{
+          # comment on b
+          b: %{y: 2, z: 1},
+          a: 1
+        }
+        """
+      )
     end
 
     test "autosorts maps and keeps comments above their key" do

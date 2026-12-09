@@ -4,7 +4,7 @@ Config-driven sorting for maps, `defstruct`s, and Ecto schemas.
 
 ## Autosort vs `# quokka:sort`
 
-Quokka has two complementary ways to sort values. Both use the same sorting implementation and comment rules.
+Quokka has two complementary ways to sort values. Both use the same sorting implementation and comment rules (except that `exclude: [:autosort_comments]` only affects config autosort).
 
 | | Config autosort | `# quokka:sort` |
 |---|---|---|
@@ -48,6 +48,7 @@ The default schema order is: `[:field, :belongs_to, :has_many, :has_one, :many_t
 |------|--------|
 | Disable config autosort entirely | `exclude: [:autosort]` |
 | Keep autosort but skip maps inside Ecto queries | `exclude: [:autosort_ecto]` |
+| Keep autosort but skip values that contain any comment | `exclude: [:autosort_comments]` |
 
 `# quokka:sort` always runs and is not affected by `exclude: [:autosort]`. See [Comment Directives](comment_directives.md).
 
@@ -57,6 +58,7 @@ For each sortable entity (map, `defstruct`, or schema block), autosort **sorts**
 
 1. **`# quokka:skip-sort`** on the line above the entity — opt out of autosort for that value only.
 2. **Ecto query context** (when `exclude: [:autosort_ecto]` is set) — maps inside detected `from` queries are not sorted. See [Ecto queries](#ecto-queries) below.
+3. **Comments inside** (when `exclude: [:autosort_comments]` is set) — values that contain any comment are not sorted, as before 2.13.0. Use this when comments group entries into sections, since sorting would scatter the sections. Comment-free values nested inside are still sorted.
 
 ## Comments
 
