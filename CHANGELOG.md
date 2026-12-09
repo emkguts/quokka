@@ -21,6 +21,7 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 - Rewrite `Enum.zip/2` followed by `Enum.map/2` with a 2-tuple-destructuring mapper to `Enum.zip_with/3` (e.g. `a |> Enum.zip(b) |> Enum.map(fn {x, y} -> f(x, y) end)` becomes `Enum.zip_with(a, b, &f/2)`). Disable it with `exclude: [:inefficient_functions]`.
 - Rewrite `Enum.group_by/2` followed by `Map.new/2` that only counts each group (`fn {k, v} -> {k, length(v)} end` or `Enum.count(v)`) to `Enum.frequencies_by/2`, in both pipe and nested-call forms. `Enum.group_by/3` is left alone. Disable it with `exclude: [:inefficient_functions]`.
 - Rewrite `Map.new(Enum.map(enum, mapper))` to `Map.new(enum, mapper)` (also for `Keyword.new`, `MapSet.new` and `Stream.map`), matching the existing rewrite of the piped form.
+- Add `exclude: [:autosort_comments]` to skip config autosort for maps, defstructs, and schemas that contain comments, as before 2.13.0. Useful when comments group entries into sections. Fixes [#164](https://github.com/emkguts/quokka/issues/164).
 
 ### Fixes
 
@@ -30,6 +31,7 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 - Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200).
 - Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187).
 - Fix captures of special forms being rewritten to invalid name + arity captures. (`&<<&1>>` and `&{&1}` were styled as `&<<>>/1` and `&{}/1`, which are both invalid.)
+- Fix autosort and `# quokka:sort` misplacing comments when sorting a multi-line map or keyword list. Comments of moved keys could end up in reverse order above the wrong key, and comments above the map could end up inside it.
 
 ### Fixes
 
