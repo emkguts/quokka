@@ -70,6 +70,15 @@ defmodule Quokka.ConfigTest do
     refute Autosort in Quokka.Config.get_styles()
   end
 
+  test "excluding :autosort_comments keeps config autosort but skips values with comments" do
+    assert :ok = set!(quokka: [autosort: [:map]])
+    refute Quokka.Config.autosort_exclude_comments?()
+
+    assert :ok = set!(quokka: [autosort: [:map], exclude: [:autosort_comments]])
+    assert Quokka.Config.autosort_exclude_comments?()
+    assert Autosort in Quokka.Config.get_styles()
+  end
+
   test "respects the `:only` and `:exclude` configuration" do
     assert :ok = set!(quokka: [only: [:configs, :deprecations], exclude: [:deprecations]])
 

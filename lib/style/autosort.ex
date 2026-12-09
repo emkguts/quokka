@@ -37,6 +37,9 @@ defmodule Quokka.Style.Autosort do
         should_skip || !is_sortable ->
           {:cont, zipper, ctx}
 
+        Quokka.Config.autosort_exclude_comments?() and has_comments_inside?(node, ctx.comments) ->
+          {:cont, zipper, ctx}
+
         true ->
           {sorted, comments} = sort(node, ctx.comments)
           {:cont, Zipper.replace(zipper, sorted), %{ctx | comments: comments}}
@@ -58,6 +61,13 @@ defmodule Quokka.Style.Autosort do
       _ ->
         false
     end
+  end
+
+  defp has_comments_inside?(node, comments) do
+    start_line = Style.meta(node)[:line] || 0
+    end_line = Style.max_line(node)
+
+    end_line > start_line && Enum.any?(comments, &(&1.line > start_line && &1.line < end_line))
   end
 
   defp collect_skip_sort_lines(comments) do
