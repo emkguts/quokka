@@ -918,6 +918,100 @@ defmodule Quokka.Style.ModuleDirectives.AliasLiftingTest do
       """
     end
 
+    test "collisions with bare names" do
+      # `Show` is the top-level module. Lifting `alias Deep.Nested.Show` would point it at `Deep.Nested.Show`
+      assert_style """
+      defmodule M do
+        @moduledoc false
+
+        def a(), do: Deep.Nested.Show.who()
+        def b(), do: Deep.Nested.Show.who()
+        def c(), do: Show.who()
+      end
+      """
+
+      assert_style """
+      defmodule M do
+        @moduledoc false
+
+        def c(), do: Show.who()
+        def a(), do: Deep.Nested.Show.who()
+        def b(), do: Deep.Nested.Show.who()
+      end
+      """
+
+      # a quote resolves its aliases against the module's aliases too
+      assert_style """
+      defmodule M do
+        @moduledoc false
+
+        def a(), do: Deep.Nested.Show.who()
+        def b(), do: Deep.Nested.Show.who()
+
+        defmacro c() do
+          quote do
+            Show.who()
+          end
+        end
+      end
+      """
+
+      assert_style """
+      defmodule M do
+        @moduledoc false
+
+        def a(), do: Deep.Nested.Show.who()
+        def b(), do: Deep.Nested.Show.who()
+
+        def c() do
+          import Show
+
+          who()
+        end
+      end
+      """
+
+      # the aliases in `a` and `b` don't reach `c`
+      assert_style """
+      defmodule M do
+        @moduledoc false
+
+        def a() do
+          alias Deep.Nested.Show
+
+          Show.who()
+        end
+
+        def b() do
+          alias Deep.Nested.Show
+
+          Show.who()
+        end
+
+        def c(), do: Show.who()
+      end
+      """
+    end
+
+    test "collisions with bare names in router scopes" do
+      # in `/timesheets`, `Show` means `MyAppWeb.TimesheetsLive.Show`.
+      # Lifting `alias AidesLive.Staff.Show` would turn it into `MyAppWeb.TimesheetsLive.AidesLive.Staff.Show`
+      assert_style """
+      defmodule MyAppWeb.Router do
+        use MyAppWeb, :router
+
+        scope "/", MyAppWeb do
+          live("/staff/:id", AidesLive.Staff.Show, :show)
+          live("/staff/:id/edit", AidesLive.Staff.Show, :edit)
+        end
+
+        scope "/timesheets", MyAppWeb.TimesheetsLive do
+          live("/:id", Show, :show)
+        end
+      end
+      """
+    end
+
     test "does not lift aliases that are already lifted" do
       # if the last module of a list in an alias is the first of an already lifted alias,
       # do not lift the alias
@@ -935,6 +1029,101 @@ defmodule Quokka.Style.ModuleDirectives.AliasLiftingTest do
       end
       """
     end
+  end
+
+  test "lifts next to bare names that don't collide" do
+    assert_style(
+      """
+      defmodule MyAppWeb.Router do
+        use MyAppWeb, :router
+
+        scope "/", MyAppWeb do
+          live("/staff/:id", AidesLive.Staff.Show, :show)
+          live("/staff/:id/edit", AidesLive.Staff.Show, :edit)
+        end
+
+        scope "/timesheets", MyAppWeb.TimesheetsLive do
+          live("/", Index, :index)
+        end
+      end
+      """,
+      """
+      defmodule MyAppWeb.Router do
+        use MyAppWeb, :router
+
+        alias AidesLive.Staff.Show
+
+        scope "/", MyAppWeb do
+          live("/staff/:id", Show, :show)
+          live("/staff/:id/edit", Show, :edit)
+        end
+
+        scope "/timesheets", MyAppWeb.TimesheetsLive do
+          live("/", Index, :index)
+        end
+      end
+      """
+    )
+
+    # a bare name that is already aliased means the same module as the lifted alias
+    assert_style(
+      """
+      defmodule M do
+        @moduledoc false
+
+        alias Deep.Nested.Show
+
+        def a(), do: Deep.Nested.Show.who()
+        def b(), do: Show.who()
+      end
+      """,
+      """
+      defmodule M do
+        @moduledoc false
+
+        alias Deep.Nested.Show
+
+        def a(), do: Show.who()
+        def b(), do: Show.who()
+      end
+      """
+    )
+
+    # so is one that a function's own alias covers
+    assert_style(
+      """
+      defmodule M do
+        @moduledoc false
+
+        def a() do
+          alias Deep.Nested.Show
+
+          Show.who()
+        end
+
+        def b() do
+          alias Deep.Nested.Show
+
+          Show.who()
+        end
+      end
+      """,
+      """
+      defmodule M do
+        @moduledoc false
+
+        alias Deep.Nested.Show
+
+        def a() do
+          Show.who()
+        end
+
+        def b() do
+          Show.who()
+        end
+      end
+      """
+    )
   end
 
   test "lifts all aliases when lift_alias_depth is 0" do
