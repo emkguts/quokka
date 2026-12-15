@@ -829,7 +829,18 @@ defmodule Quokka.Style.ModuleDirectives do
         # move the focus to the body block, zkipping over the alias (and the `for` keyword for `defimpl`)
         {:skip, zipper |> Zipper.down() |> Zipper.rightmost() |> Zipper.down() |> Zipper.down(), lifts}
 
+      # references inside a quote aren't rewritten, but the quote resolves the first segment of each one
+      # against the module's aliases (even when the quote has its own `alias`), so a lift would change them
       {{:quote, _, _}, _} = zipper, lifts ->
+        lifts =
+          Zipper.reduce_while(zipper, lifts, fn
+            {{:__aliases__, _, [first | _]}, _} = zipper, lifts ->
+              {:skip, zipper, take_bare_name(lifts, [first], dealiases, nil)}
+
+            zipper, lifts ->
+              {:cont, zipper, lifts}
+          end)
+
         {:skip, zipper, lifts}
 
       {{:__aliases__, _, [first, _ | _] = aliases}, _} = zipper, lifts ->
@@ -892,8 +903,12 @@ defmodule Quokka.Style.ModuleDirectives do
           {:skip, zipper, lifts}
         end
 
-      {{directive, _, [{:__aliases__, _, _} | _]}, _} = zipper, lifts when directive in [:use, :import, :behaviour] ->
-        {:cont, zipper |> Zipper.down() |> Zipper.rightmost(), lifts}
+      {{:__aliases__, _, [_] = aliases}, _} = zipper, lifts ->
+        {:skip, zipper, take_bare_name(lifts, aliases, dealiases, zipper)}
+
+      {{directive, _, [{:__aliases__, _, aliases} | _]}, _} = zipper, lifts
+      when directive in [:use, :import, :behaviour] ->
+        {:cont, zipper |> Zipper.down() |> Zipper.rightmost(), take_bare_name(lifts, aliases, dealiases, zipper)}
 
       zipper, lifts ->
         {:cont, zipper, lifts}
@@ -905,6 +920,25 @@ defmodule Quokka.Style.ModuleDirectives do
       end
     end)
     |> MapSet.new(fn {_, {aliases, _count}} -> aliases end)
+  end
+
+  # A one-segment name like `Show` means the top-level `Show` (or, inside a Phoenix router `scope`, a module relative to
+  # the scope). Lifting `alias Deep.Nested.Show` would quietly point it at `Deep.Nested.Show`, so the name is taken.
+  # Names that are already aliased keep their meaning: by the module (other lifts of the name are excluded anyway),
+  # or by an `alias` earlier in an enclosing block, like one at the top of a function.
+  defp take_bare_name(lifts, [name], dealiases, zipper) when is_atom(name) and not is_map_key(dealiases, name) do
+    if lifts[name] == :collision_with_bare_name or (zipper && aliased_in_scope?(zipper, name)),
+      do: lifts,
+      else: Map.put(lifts, name, :collision_with_bare_name)
+  end
+
+  defp take_bare_name(lifts, _aliases, _dealiases, _zipper), do: lifts
+
+  defp aliased_in_scope?({_node, nil}, _name), do: false
+
+  defp aliased_in_scope?({_node, %{l: left, ptree: parent}}, name) do
+    Enum.any?(left, &(match?({:alias, _, _}, &1) and is_map_key(AliasEnv.define(&1), name))) or
+      aliased_in_scope?(parent, name)
   end
 
   defp do_lift_aliases(ast, to_alias) do

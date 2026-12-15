@@ -214,3 +214,12 @@ C.bar()
 ### Collisions
 
 Quokka won't lift aliases that will collide with existing aliases, and likewise won't lift any module whose name would collide with a standard library name.
+
+It also won't lift a module whose last part is used on its own in the same module, like the top-level `Show` or a module named relative to a Phoenix router `scope`. After the lift, that bare name would point at the lifted module instead:
+
+```elixir
+# `Deep.Nested.Show` isn't lifted, since `alias Deep.Nested.Show` would change what `Show` means here
+Deep.Nested.Show.who()
+Deep.Nested.Show.who()
+Show.who()
+```

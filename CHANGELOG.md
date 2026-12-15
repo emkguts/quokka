@@ -29,6 +29,7 @@ Quokka follows [Semantic Versioning](https://semver.org) and
 - Keep comments with their statements when `:configs` sorts `config/*.exs` files. Comments no longer land inside another statement's keyword list or get separated from the statement they describe, and standalone comment blocks stay intact, moving with the statement above them. Fixes [#198](https://github.com/emkguts/quokka/issues/198).
 - Read Credo checks added via the `extra` section of `.credo.exs` when there's no `enabled` section. Fixes [#200](https://github.com/emkguts/quokka/issues/200).
 - Stop rewriting `with true <- x, do: body` to `if x, do: body`. That rewrite changed semantics: `with` returns the unmatched value (`false`, `:foo`, etc.) while `if` treats the head as truthy/falsey. Fixes [#187](https://github.com/emkguts/quokka/issues/187).
+- Don't lift an alias whose last part is also used on its own in the module, like the top-level `Show` or a module named relative to a Phoenix router `scope`. Lifting `alias Deep.Nested.Show` made those bare names point at `Deep.Nested.Show`, so the code still compiled but called a different module. Fixes [#196](https://github.com/emkguts/quokka/issues/196).
 - Fix captures of special forms being rewritten to invalid name + arity captures. (`&<<&1>>` and `&{&1}` were styled as `&<<>>/1` and `&{}/1`, which are both invalid.)
 
 ### Fixes
